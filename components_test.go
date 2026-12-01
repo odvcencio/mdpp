@@ -152,17 +152,31 @@ func TestBackcompatEscapedBraces(t *testing.T) {
 	}
 }
 
-// A self-closing LOWERCASE tag stays HTMLInline, not a component.
+// A self-closing LOWERCASE tag is never reinterpreted as a component:
+// standalone `<br/>\n` stays HTMLBlock (CommonMark HTML block type 7), and
+// inline `<br/>` stays HTMLInline.
 func TestBackcompatLowercaseSelfClosing(t *testing.T) {
-	got := parseDump(t, "<br/>\n")
-	want := strings.Join([]string{
+	gotBlock := parseDump(t, "<br/>\n")
+	wantBlock := strings.Join([]string{
 		`(Document)`,
-		`  (Paragraph)`,
-		`    (HTMLInline "<br/>")`,
+		`  (HTMLBlock "<br/>\n")`,
 		``,
 	}, "\n")
-	if got != want {
-		t.Errorf("lowercase self-closing tag was reinterpreted\n--- want\n%s\n--- got\n%s", want, got)
+	if gotBlock != wantBlock {
+		t.Errorf("standalone lowercase self-closing tag was reinterpreted\n--- want\n%s\n--- got\n%s", wantBlock, gotBlock)
+	}
+
+	gotInline := parseDump(t, "a <br/> b\n")
+	wantInline := strings.Join([]string{
+		`(Document)`,
+		`  (Paragraph)`,
+		`    (Text "a ")`,
+		`    (HTMLInline "<br/>")`,
+		`    (Text " b")`,
+		``,
+	}, "\n")
+	if gotInline != wantInline {
+		t.Errorf("inline lowercase self-closing tag was reinterpreted\n--- want\n%s\n--- got\n%s", wantInline, gotInline)
 	}
 }
 

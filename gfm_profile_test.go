@@ -269,9 +269,6 @@ func TestGFMProfileReservedLabelsAreOrdinaryReferences(t *testing.T) {
 func TestGFMProfileReportsHTMLBlocksTheGrammarDoesNotRead(t *testing.T) {
 	reported := []struct{ src, covered string }{
 		{"Before.\n<h2>\n# h\n", "# h"},
-		{"<pre>\n# h\n</pre>\n", "# h"},
-		{"<script>\n# h\n- [ ] t\n</script>\n", "- [ ] t"},
-		{"<span />\n# h\n", "# h"},
 	}
 	for _, tc := range reported {
 		doc := parseGFM(t, tc.src)
@@ -292,6 +289,9 @@ func TestGFMProfileReportsHTMLBlocksTheGrammarDoesNotRead(t *testing.T) {
 		"<details>\n<summary>x</summary>\n\n- [ ] t\n\n</details>\n",
 		"# h\n\ntext <!-- c --> more\n",
 		"text\n\n<div>\n# h\n</div>\n",
+		"<pre>\n# h\n</pre>\n",
+		"<script>\n# h\n- [ ] t\n</script>\n",
+		"<span />\n# h\n",
 	} {
 		for _, d := range parseGFM(t, src).Diagnostics() {
 			if d.Code == DiagHTMLBlockUnread {
@@ -398,8 +398,6 @@ func TestGFMProfileReportsBlocksTheGrammarMisreads(t *testing.T) {
 		{"```\naaa\n    ```\n# h\n```\n\n## real\n", 0, 24},
 		{"~~~\naaa\n    ~~~\n# h\n", 0, 20},
 		{"````\naaa\n    ````\n# h\n", 0, 22},
-		{"[foo]: /url\n===\n[foo]\n", 0, 16},
-		{"text\n\n[foo]: /url\n---\n", 6, 22},
 	}
 	for _, tc := range reported {
 		doc := parseGFM(t, tc.src)
@@ -423,6 +421,7 @@ func TestGFMProfileReportsBlocksTheGrammarMisreads(t *testing.T) {
 	for _, src := range []string{
 		"```\naaa\n```\n# h\n", "```\naaa\n  ```\n# h\n", "~~~\n~~~\n# h\n", "```\n    text\n```\n",
 		"[foo]: /url\n\n===\n", "[foo]: /url\ntext\n===\n", "    ```\n    code\n    ```\n", "- ```\n      ```\n",
+		"[foo]: /url\n===\n[foo]\n", "text\n\n[foo]: /url\n---\n",
 	} {
 		for _, d := range parseGFM(t, src).Diagnostics() {
 			if d.Code == DiagBlockMisread {

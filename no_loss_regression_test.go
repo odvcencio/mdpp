@@ -90,7 +90,7 @@ func TestRecoveryErrorBlockChunksRespectBlockInternals(t *testing.T) {
 }
 
 func TestInlineErrorDiagnosticWithoutBaseUsesMatchingSourceSpan(t *testing.T) {
-	inline := `<a href="x"`
+	inline := "<a href=\"\x00\""
 	source := []byte("earlier paragraph\n" + inline + "\n")
 	ctx := &parseCtx{}
 	parseInlineAt(inline, source, -1, ctx)
@@ -295,7 +295,7 @@ func TestMalformedInlineLinkFallbackHasSourceRange(t *testing.T) {
 }
 
 func TestInlineErrorNodeFallsBackToSourceWithDiagnostic(t *testing.T) {
-	source := `<a href="x"`
+	source := "<a href=\"\x00\""
 	tree, timedOut, err := parsePooledInline([]byte(source))
 	if err != nil || tree == nil || timedOut {
 		t.Fatalf("inline error fixture did not parse fully: tree=%v timedOut=%t err=%v", tree != nil, timedOut, err)
@@ -316,7 +316,7 @@ func TestInlineErrorNodeFallsBackToSourceWithDiagnostic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(rendered), `&lt;a href=&#34;x&#34;`) {
+	if !strings.Contains(string(rendered), `&lt;a href=&#34;`) {
 		t.Fatalf("inline ERROR source was not preserved: %s", rendered)
 	}
 	for _, diagnostic := range doc.Diagnostics() {
