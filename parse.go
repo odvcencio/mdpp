@@ -28,8 +28,8 @@ var (
 )
 
 type headingTextRepair struct {
-	ordinal int
-	text    string
+	lineStart int
+	text      string
 	// offset is the byte offset of text in the source, so that the re-parsed
 	// inline nodes keep their source ranges.
 	offset int
@@ -219,6 +219,28 @@ func parseDocumentCtx(source []byte, ctx *parseCtx) *Document {
 	return doc
 }
 
+// childParse shares budget and cache while retaining the child's document scope.
+func childParse(ctx *parseCtx, atDocumentStart bool) (*parseCtx, func()) {
+	if ctx == nil {
+		ctx = &parseCtx{}
+	}
+	fragment, refs := ctx.inFragment, ctx.deferReferenceLinks
+	ctx.inFragment = fragment || !atDocumentStart
+	ctx.deferReferenceLinks = true
+	return ctx, func() {
+		ctx.inFragment, ctx.deferReferenceLinks = fragment, refs
+	}
+}
+
+func parseFrontmatterEnd(source []byte, ctx *parseCtx) int {
+	if ctx.allowsFrontmatter() {
+		if block, err := ReadFrontmatter(source, 0); err == nil && block != nil && block.YAML.Start != block.YAML.End {
+			return block.Closing.End
+		}
+	}
+	return 0
+}
+
 // parseDocumentRetainTree parses source and, when the primary tree-sitter
 // path is used, returns the resulting *Tree for callers that want to retain
 // it for incremental reparses. prevTree (if non-nil) is fed to
@@ -238,13 +260,8 @@ func parseDocumentRetainTree(source []byte, prevTree *gotreesitter.Tree) (*Docum
 
 func parseDocumentRetainTreeCtx(source []byte, prevTree *gotreesitter.Tree, ctx *parseCtx) (*Document, *gotreesitter.Tree) {
 	// Recursion guard. Container directive trailing-chunk reparsing
-	// (parseContainerChildrenCtx → appendParsedChunkCtx → parseDocument →
-	// parseDocumentRetainTreeCtx) can re-encounter the same opener literal
-	// inside an inline span / table cell that the extension scanner doesn't
-	// honor, causing unbounded recursion. Maintain a depth counter even when
-	// callers passed ctx=nil — synthesize a transient counter-only ctx so
-	// the cap fires on the nil-ctx recursion path too (the path that
-	// appendParsedChunkCtx takes via parseDocument).
+	// can re-encounter an opener during fragment recovery. Keep the same
+	// parse budget and depth limit through those recursive calls.
 	if ctx == nil {
 		ctx = &parseCtx{}
 	}
@@ -278,18 +295,21 @@ func parseDocumentRetainTreeCtx(source []byte, prevTree *gotreesitter.Tree, ctx 
 		// are inserted where the grammar reads better with them (see
 		// gfmLowerSource); the ranges are mapped back like the alert lowering.
 		source, inserts = gfmLowerSource(source)
-	} else if block, err := ReadFrontmatter(source, 0); err == nil && block != nil && block.YAML.Start != block.YAML.End {
-		frontmatterEnd := block.Closing.End
-		body, bodyInserts := lowerMarkdownPlusSource(source[frontmatterEnd:])
+	} else {
+		frontmatterEnd := parseFrontmatterEnd(source, ctx)
+		body, bodyInserts := lowerMarkdownPlusSource(source[frontmatterEnd:], ctx.budget)
 		if len(bodyInserts) > 0 {
-			preserved := append([]byte(nil), source[:frontmatterEnd]...)
-			source = append(preserved, body...)
-			for _, at := range bodyInserts {
-				inserts = append(inserts, at+frontmatterEnd)
+			inserts = bodyInserts
+			if frontmatterEnd == 0 {
+				source = body
+			} else {
+				preserved := append([]byte(nil), source[:frontmatterEnd]...)
+				source = append(preserved, body...)
+				for i := range inserts {
+					inserts[i] += frontmatterEnd
+				}
 			}
 		}
-	} else {
-		source, inserts = lowerMarkdownPlusSource(source)
 	}
 	// tree-sitter markdown requires a trailing newline for correct parsing.
 	if len(source) > 0 && source[len(source)-1] != '\n' {
@@ -407,12 +427,9 @@ func parseLoweredDocumentCtx(source []byte, prevTree *gotreesitter.Tree, ctx *pa
 			return doc, nil
 		}
 	}
-	parseSource := source
-	var htmlBlocks []gfmHTMLBlock
-	if ctx.gfm() {
-		parseSource = protectGFMFenceContent(parseSource)
-		parseSource, htmlBlocks = protectGFMRawTextBlocks(parseSource)
-	}
+	frontmatterEnd := parseFrontmatterEnd(source, ctx)
+	parseSource := protectMarkdownFenceContent(source, frontmatterEnd)
+	parseSource, htmlBlocks := protectRawTextareaBlocks(parseSource, frontmatterEnd, ctx.gfm())
 	parseSource, headingRepairs := protectSlowATXHeadingPunctuation(parseSource, htmlBlocks)
 	// Caller edits use original source positions and text. A transformed
 	// grammar input cannot safely reuse that edit or be retained for another.
@@ -461,6 +478,26 @@ func parseLoweredDocumentCtx(source []byte, prevTree *gotreesitter.Tree, ctx *pa
 	}
 
 	bt := gotreesitter.Bind(tree)
+	nested := protectNestedTextareaBlocks(parseSource, bt, ctx.budget)
+	if !bytes.Equal(nested, parseSource) && ctx.budget.check() {
+		tree.Release()
+		tree = nil
+		reusable = false
+		tree, err = parsePooledWithBudget(lang, nil, nested, ctx.budget, 0)
+		ctx.budget.noteTreeStop(tree)
+		if err == nil && tree != nil {
+			bt = gotreesitter.Bind(tree)
+		}
+	}
+	if !ctx.budget.check() {
+		if topLevel {
+			ctx.cache.pruneNotIn(ctx.seen)
+		}
+		return budgetFallback(source, ctx.budget), nil
+	}
+	if err != nil || tree == nil {
+		return noTreeDocument(source), nil
+	}
 	refs := collectLinkRefDefs(bt, bt.RootNode(), ctx.gfm(), ctx.budget)
 	if !ctx.budget.check() {
 		if topLevel {
@@ -718,59 +755,51 @@ func isASCIIAlphaNumeric(b byte) bool {
 // block quote. It only inserts "> " at the start of lines. It returns the
 // offsets, in the lowered text, of each insertion so that ranges can be mapped
 // back to the input.
-func lowerMarkdownPlusSource(source []byte) ([]byte, []int) {
+func lowerMarkdownPlusSource(source []byte, budget *parseBudget) ([]byte, []int) {
 	if !bytes.Contains(source, []byte("[!")) {
 		return source, nil
 	}
+	lines := sourceLines(source)
+	htmlEnds := rawHTMLBeforeAlerts(source, lines, markdownHTMLBlockEnds(source, lines), budget)
 	var out []byte
 	var inserts []int
-	inFence := false
+	var fenceMarker byte
+	var fenceLength int
+	var directiveFences []int
+	htmlEnd := -1
 	inAdmonition := false
-	changed := false
-	for pos := 0; pos <= len(source); {
-		end := bytes.IndexByte(source[pos:], '\n')
-		last := end < 0
-		if last {
-			end = len(source)
-		} else {
-			end += pos
+	for i, line := range lines {
+		if end, ok := htmlEnds[i]; ok {
+			htmlEnd = end
 		}
-		line := string(source[pos:end])
-		trimmed := strings.TrimSpace(line)
+		literal := i <= htmlEnd || updateMarkdownFence(line.text, &fenceMarker, &fenceLength)
 		prefix := false
-		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
-			inFence = !inFence
-		}
-		if !inFence {
+		if literal {
+			inAdmonition = false
+		} else {
+			oldDepth := len(directiveFences)
+			directiveFences = advanceDirectiveFences(directiveFences, line.text)
 			switch {
-			case admonitionMarkerLineRe.MatchString(line):
-				inAdmonition = true
-			case inAdmonition && trimmed == "":
+			case oldDepth != len(directiveFences), trimMarkdownSpace(line.text) == "":
 				inAdmonition = false
-			case inAdmonition && !strings.HasPrefix(strings.TrimLeft(line, " \t"), ">"):
+			case admonitionMarkerLineRe.MatchString(line.text):
+				inAdmonition = true
+			case inAdmonition && !strings.HasPrefix(strings.TrimLeft(line.text, " \t"), ">"):
 				prefix = true
 			}
 		}
 		if prefix {
-			if !changed {
-				out = append(make([]byte, 0, len(source)+16), source[:pos]...)
-				changed = true
+			if out == nil {
+				out = append(make([]byte, 0, len(source)+16), source[:line.start]...)
 			}
 			inserts = append(inserts, len(out))
 			out = append(out, '>', ' ')
 		}
-		if changed {
-			out = append(out, source[pos:end]...)
-			if !last {
-				out = append(out, '\n')
-			}
+		if out != nil {
+			out = append(out, source[line.start:line.next]...)
 		}
-		if last {
-			break
-		}
-		pos = end + 1
 	}
-	if !changed {
+	if out == nil {
 		return source, nil
 	}
 	return out, inserts
@@ -821,12 +850,9 @@ func parseSimpleBlockquoteDocument(source []byte, ctx *parseCtx) *Document {
 	// Reuse the main parser for the stripped block content, sharing its work
 	// budget so nested quotes cannot reset the parse limits.
 	innerSource := []byte(strings.Join(contentLines, "\n") + "\n")
-	var inner *Document
-	if ctx != nil {
-		inner = parseDocumentCtx(innerSource, ctx)
-	} else {
-		inner = MustParse(innerSource)
-	}
+	innerCtx, finish := childParse(ctx, false)
+	inner := parseDocumentCtx(innerSource, innerCtx)
+	finish()
 	// The quote ends with its last line; blank lines after it are not part of it.
 	quoteEnd := len(bytes.TrimRight(source, " \t\r\n"))
 	if quoteEnd < len(source) && source[quoteEnd] != '\n' {
@@ -855,7 +881,11 @@ func parseSimpleBlockquoteDocument(source []byte, ctx *parseCtx) *Document {
 		diagnostics = remapQuoteRanges(quote, source, lines, contentLines, offsets, inner.diagnostics)
 	}
 	doc := &Document{Root: &Node{Type: NodeDocument, Children: []*Node{quote}, Range: sourceRange(source, 0, len(source))}, Source: source, diagnostics: diagnostics}
+	if inner != nil {
+		doc.linkRefDefs = inner.linkRefDefs
+	}
 	doc.extractFrontmatterCtx(ctx)
+	finishReferenceLinks(doc, ctx)
 	return doc
 }
 
@@ -1255,14 +1285,20 @@ func topLevelHeadingChunks(source []byte) []blockChunk {
 	}
 
 	starts := make([]blockChunk, 0, 8)
-	inFence := false
+	htmlEnds := markdownHTMLBlockEnds(source, lines)
+	htmlEnd := -1
+	var fenceMarker byte
+	var fenceLength int
+	var directiveFences []int
 	for lineIndex, line := range lines {
-		trimmed := trimMarkdownSpace(line.text)
-		if isMarkdownFenceLine(trimmed) {
-			inFence = !inFence
+		if end, ok := htmlEnds[lineIndex]; ok {
+			htmlEnd = end
+		}
+		if lineIndex <= htmlEnd || updateMarkdownFence(line.text, &fenceMarker, &fenceLength) {
 			continue
 		}
-		if inFence || !isTopLevelATXHeadingLine(line.text) {
+		directiveFences = advanceDirectiveFences(directiveFences, line.text)
+		if len(directiveFences) > 0 || !isTopLevelATXHeadingLine(line.text) {
 			continue
 		}
 		starts = append(starts, blockChunk{
@@ -1340,9 +1376,15 @@ func appendParsedSegmentCtx(children []*Node, diagnostics *[]Diagnostic, linkRef
 		return children
 	}
 
-	cacheEnabled := ctx != nil && ctx.cache != nil
+	ctx, finish := childParse(ctx, start == 0)
+	defer finish()
+	cacheEnabled := ctx.cache != nil
+	role := roleChunk
+	if !ctx.inFragment {
+		role = roleDocumentStartChunk
+	}
 	if cacheEnabled && len(chunkSource) > 0 {
-		key := hashContent(roleChunk, chunkSource)
+		key := hashContent(role, chunkSource)
 		ctx.recordSeen(key)
 		if e, ok := ctx.cache.get(key); ok {
 			ctx.hits++
@@ -1356,6 +1398,7 @@ func appendParsedSegmentCtx(children []*Node, diagnostics *[]Diagnostic, linkRef
 					chunk.startCol,
 				))
 			}
+			appendLinkRefDefs(linkRefs, e.linkRefDefs)
 			return children
 		}
 		ctx.misses++
@@ -1371,9 +1414,7 @@ func appendParsedSegmentCtx(children []*Node, diagnostics *[]Diagnostic, linkRef
 	if len(doc.diagnostics) > 0 {
 		*diagnostics = append(*diagnostics, bodyDocDiagnostics(doc, source, start)...)
 	}
-	for k, v := range doc.linkRefDefs {
-		linkRefs[k] = v
-	}
+	appendLinkRefDefs(linkRefs, doc.linkRefDefs)
 
 	// A chunk that is one paragraph can come back with the paragraph itself
 	// as the root. Keep that paragraph; its children alone are inline nodes.
@@ -1395,15 +1436,25 @@ func appendParsedSegmentCtx(children []*Node, diagnostics *[]Diagnostic, linkRef
 	// A chunk that has diagnostics is not cached: a cache hit would give back
 	// its nodes without the diagnostics that say what was discarded.
 	if cacheEnabled && len(doc.diagnostics) == 0 {
-		key := hashContent(roleChunk, chunkSource)
+		key := hashContent(role, chunkSource)
 		ctx.cache.put(key, &cacheEntry{
-			children:  cachedChildren,
-			baseStart: 0,
-			baseLine:  chunk.startLine,
-			baseCol:   chunk.startCol,
+			children:    cachedChildren,
+			linkRefDefs: doc.linkRefDefs,
+			baseStart:   0,
+			baseLine:    chunk.startLine,
+			baseCol:     chunk.startCol,
 		})
 	}
 	return children
+}
+
+// Reference labels are global, and the first definition in document order wins.
+func appendLinkRefDefs(dst, src map[string]linkRefDef) {
+	for name, definition := range src {
+		if _, exists := dst[name]; !exists {
+			dst[name] = definition
+		}
+	}
 }
 
 // trimMarkdownSpace trims the characters that Markdown treats as whitespace
@@ -2428,13 +2479,15 @@ func parseContainerDocumentCtx(source []byte, ctx *parseCtx) *Document {
 		return nil
 	}
 	lines := sourceLines(source)
-	children, diagnostics, found := parseContainerChildrenCtx(source, lines, 0, len(lines), 0, len(source), ctx)
+	refs := make(map[string]linkRefDef)
+	children, diagnostics, found := parseContainerChildrenCtx(source, lines, refs, ctx)
 	if !found {
 		return nil
 	}
 	root := &Node{Type: NodeDocument, Children: children, Range: sourceRange(source, 0, len(source))}
-	doc := &Document{Root: root, Source: source, diagnostics: diagnostics}
+	doc := &Document{Root: root, Source: source, diagnostics: diagnostics, linkRefDefs: refs}
 	doc.extractFrontmatterCtx(ctx)
+	finishReferenceLinks(doc, ctx)
 	processTOC(doc)
 	return doc
 }
@@ -2461,23 +2514,34 @@ func sourceLines(source []byte) []sourceLine {
 	return lines
 }
 
-func parseContainerChildren(source []byte, lines []sourceLine, from int, to int, chunkStart int, chunkEnd int) ([]*Node, []Diagnostic, bool) {
-	return parseContainerChildrenCtx(source, lines, from, to, chunkStart, chunkEnd, nil)
-}
-
-func parseContainerChildrenCtx(source []byte, lines []sourceLine, from int, to int, chunkStart int, chunkEnd int, ctx *parseCtx) ([]*Node, []Diagnostic, bool) {
+func parseContainerChildrenCtx(source []byte, lines []sourceLine, refs map[string]linkRefDef, ctx *parseCtx) ([]*Node, []Diagnostic, bool) {
 	var children []*Node
 	var diagnostics []Diagnostic
 	found := false
-	cursor := chunkStart
+	cursor := 0
+	to, chunkEnd := len(lines), len(source)
+	frontmatterEnd := parseFrontmatterEnd(source, ctx)
+	htmlEnds := markdownHTMLBlockEnds(source, lines)
+	appendChunk := func(end int) {
+		row, col := sourceLineCol(source, cursor)
+		children = appendParsedSegmentCtx(children, &diagnostics, refs, source,
+			blockChunk{start: cursor, end: end, startLine: row, startCol: col}, ctx)
+	}
 	var fenceMarker byte
 	var fenceLength int
 
-	for i := from; i < to; i++ {
+	for i := 0; i < to; i++ {
 		if ctx != nil && ctx.budget != nil && !ctx.budget.check() {
 			return children, diagnostics, found
 		}
 		line := lines[i]
+		if line.start < frontmatterEnd {
+			continue
+		}
+		if end, literal := htmlEnds[i]; literal {
+			i = end
+			continue
+		}
 		if updateMarkdownFence(line.text, &fenceMarker, &fenceLength) {
 			continue
 		}
@@ -2486,7 +2550,7 @@ func parseContainerChildrenCtx(source []byte, lines []sourceLine, from int, to i
 			continue
 		}
 		found = true
-		children = appendParsedChunkCtx(children, &diagnostics, source[cursor:line.start], source, cursor, ctx)
+		appendChunk(line.start)
 		if info.badAttributes {
 			diagnostics = append(diagnostics, Diagnostic{
 				Code: DiagDirectiveAttributes, Severity: SeverityWarning,
@@ -2502,6 +2566,10 @@ func parseContainerChildrenCtx(source []byte, lines []sourceLine, from int, to i
 		for j := i + 1; j < to; j++ {
 			if ctx != nil && ctx.budget != nil && !ctx.budget.check() {
 				return children, diagnostics, found
+			}
+			if end, literal := htmlEnds[j]; literal {
+				j = end
+				continue
 			}
 			bodyLine := lines[j]
 			if updateMarkdownFence(bodyLine.text, &bodyFenceMarker, &bodyFenceLength) {
@@ -2534,6 +2602,7 @@ func parseContainerChildrenCtx(source []byte, lines []sourceLine, from int, to i
 		bodyDoc, bodyShifted := parseBodyChunkCtx(source, bodyStart, bodyEnd, ctx)
 		var bodyChildren []*Node
 		if bodyDoc != nil && bodyDoc.Root != nil {
+			appendLinkRefDefs(refs, bodyDoc.linkRefDefs)
 			bodyChildren = append(bodyChildren, bodyDoc.Root.Children...)
 			if !bodyShifted {
 				for _, child := range bodyChildren {
@@ -2557,81 +2626,8 @@ func parseContainerChildrenCtx(source []byte, lines []sourceLine, from int, to i
 	if !found {
 		return nil, nil, false
 	}
-	children = appendParsedChunkCtx(children, &diagnostics, source[cursor:chunkEnd], source, cursor, ctx)
+	appendChunk(chunkEnd)
 	return children, diagnostics, found
-}
-
-func appendParsedChunk(children []*Node, chunk []byte, source []byte, offset int) []*Node {
-	return appendParsedChunkCtx(children, nil, chunk, source, offset, nil)
-}
-
-// appendParsedChunkCtx parses a container-path source chunk, shifts its node
-// ranges to be relative to the outer source, and appends the resulting block
-// nodes. The diagnostics of the chunk, shifted the same way, are appended to
-// diagnostics when it is not nil. When ctx is non-nil, the chunk's parsed
-// children are cached (by chunk content hash) so identical chunks on a
-// subsequent incremental parse reuse the cached subtrees instead of
-// re-parsing; a chunk with diagnostics is not cached, because a cache hit would
-// lose them.
-func appendParsedChunkCtx(children []*Node, diagnostics *[]Diagnostic, chunk []byte, source []byte, offset int, ctx *parseCtx) []*Node {
-	if strings.TrimSpace(string(chunk)) == "" {
-		return children
-	}
-	addDiagnostics := func(doc *Document) {
-		if diagnostics != nil {
-			*diagnostics = append(*diagnostics, bodyDocDiagnostics(doc, source, offset)...)
-		}
-	}
-	if ctx != nil && ctx.cache == nil {
-		doc := parseDocumentCtx(chunk, ctx)
-		if doc == nil || doc.Root == nil {
-			return children
-		}
-		addDiagnostics(doc)
-		for _, child := range doc.Root.Children {
-			shiftNodeRanges(child, source, offset)
-			children = append(children, child)
-		}
-		return children
-	}
-	if ctx != nil && len(chunk) > 0 {
-		key := hashContent(roleChunk, chunk)
-		ctx.recordSeen(key)
-		if e, ok := ctx.cache.get(key); ok {
-			ctx.hits++
-			for _, child := range e.children {
-				clone := cloneAndShift(child, offset-e.baseStart, source)
-				children = append(children, clone)
-			}
-			return children
-		}
-		ctx.misses++
-		doc := parseDocumentCtx(chunk, ctx)
-		if doc == nil || doc.Root == nil {
-			return children
-		}
-		addDiagnostics(doc)
-		cachedChildren := make([]*Node, 0, len(doc.Root.Children))
-		for _, child := range doc.Root.Children {
-			shiftNodeRanges(child, source, offset)
-			children = append(children, child)
-			cachedChildren = append(cachedChildren, cloneAndShift(child, -offset, nil))
-		}
-		if len(doc.diagnostics) == 0 {
-			ctx.cache.put(key, &cacheEntry{children: cachedChildren, baseStart: 0})
-		}
-		return children
-	}
-	doc := parseDocument(chunk)
-	if doc == nil || doc.Root == nil {
-		return children
-	}
-	addDiagnostics(doc)
-	for _, child := range doc.Root.Children {
-		shiftNodeRanges(child, source, offset)
-		children = append(children, child)
-	}
-	return children
 }
 
 // parseBodyChunkCtx parses the body slice of a container directive. When
@@ -2646,33 +2642,30 @@ func appendParsedChunkCtx(children []*Node, diagnostics *[]Diagnostic, chunk []b
 // container-body depth via ctx.containerDepth.
 func parseBodyChunkCtx(source []byte, bodyStart, bodyEnd int, ctx *parseCtx) (*Document, bool) {
 	chunk := source[bodyStart:bodyEnd]
-	if ctx != nil {
-		if ctx.containerDepth >= maxContainerDepth {
-			// Bail out — treat the body as a raw paragraph wrapped in a
-			// minimal NodeDocument so the outer container still has well-
-			// formed children but no further recursion occurs.
-			root := &Node{
-				Type: NodeDocument,
-				Children: []*Node{{
-					Type:    NodeParagraph,
-					Literal: string(chunk),
-					Range:   sourceRange(source, bodyStart, bodyEnd),
-				}},
-				Range: sourceRange(source, bodyStart, bodyEnd),
-			}
-			return &Document{Root: root, Source: source, diagnostics: []Diagnostic{{
-				Code:     "MDPP-PARSE-003",
-				Severity: SeverityWarning,
-				Message:  "container directive body recursion depth exceeded; treating remainder as raw text",
-				Range:    sourceRange(source, bodyStart, bodyEnd),
-			}}}, false
+	ctx, finish := childParse(ctx, false)
+	defer finish()
+	if ctx.containerDepth >= maxContainerDepth {
+		// Bail out — treat the body as a raw paragraph wrapped in a
+		// minimal NodeDocument so the outer container still has well-
+		// formed children but no further recursion occurs.
+		root := &Node{
+			Type: NodeDocument,
+			Children: []*Node{{
+				Type:    NodeParagraph,
+				Literal: string(chunk),
+				Range:   sourceRange(source, bodyStart, bodyEnd),
+			}},
+			Range: sourceRange(source, bodyStart, bodyEnd),
 		}
-		ctx.containerDepth++
-		defer func() { ctx.containerDepth-- }()
+		return &Document{Root: root, Source: source, diagnostics: []Diagnostic{{
+			Code:     "MDPP-PARSE-003",
+			Severity: SeverityWarning,
+			Message:  "container directive body recursion depth exceeded; treating remainder as raw text",
+			Range:    sourceRange(source, bodyStart, bodyEnd),
+		}}}, false
 	}
-	if ctx == nil {
-		return parseDocument(chunk), false
-	}
+	ctx.containerDepth++
+	defer func() { ctx.containerDepth-- }()
 	if ctx.cache == nil {
 		return parseDocumentCtx(chunk, ctx), false
 	}
@@ -2684,7 +2677,7 @@ func parseBodyChunkCtx(source []byte, bodyStart, bodyEnd int, ctx *parseCtx) (*D
 		for _, child := range e.children {
 			root.Children = append(root.Children, cloneAndShift(child, bodyStart-e.baseStart, source))
 		}
-		return &Document{Root: root, Source: source}, true
+		return &Document{Root: root, Source: source, linkRefDefs: e.linkRefDefs}, true
 	}
 	ctx.misses++
 	doc := parseDocumentCtx(chunk, ctx)
@@ -2699,7 +2692,7 @@ func parseBodyChunkCtx(source []byte, bodyStart, bodyEnd int, ctx *parseCtx) (*D
 		shiftNodeRanges(child, source, bodyStart)
 	}
 	if len(doc.diagnostics) == 0 {
-		ctx.cache.put(key, &cacheEntry{children: cachedChildren, baseStart: 0})
+		ctx.cache.put(key, &cacheEntry{children: cachedChildren, linkRefDefs: doc.linkRefDefs, baseStart: 0})
 	}
 	return doc, true
 }
@@ -2828,10 +2821,8 @@ func parseContainerInfoAttrs(attrs map[string]string, raw string) bool {
 func protectSlowATXHeadingPunctuation(source []byte, htmlBlocks []gfmHTMLBlock) ([]byte, []headingTextRepair) {
 	var protected []byte
 	var repairs []headingTextRepair
-	inFence := false
-	headingOrdinal := 0
-	previousLineCanBeSetextHeading := false
-
+	var fenceMarker byte
+	var fenceLength int
 	for start := 0; start < len(source); {
 		end := start
 		for end < len(source) && source[end] != '\n' {
@@ -2840,51 +2831,26 @@ func protectSlowATXHeadingPunctuation(source []byte, htmlBlocks []gfmHTMLBlock) 
 		for len(htmlBlocks) > 0 && htmlBlocks[0].end <= start {
 			htmlBlocks = htmlBlocks[1:]
 		}
-		if len(htmlBlocks) > 0 && htmlBlocks[0].start <= start {
-			previousLineCanBeSetextHeading = false
-			start = end + 1
-			continue
-		}
+		inHTML := len(htmlBlocks) > 0 && htmlBlocks[0].start <= start
 		line := source[start:end]
-		trimmed := strings.TrimSpace(string(line))
-
-		if isMarkdownFenceLine(trimmed) {
-			inFence = !inFence
-			previousLineCanBeSetextHeading = false
-		} else if inFence {
-			previousLineCanBeSetextHeading = false
-		} else if text, htmlOffsets, ok := slowATXHeadingRawTextHTML(line); ok {
-			if protected == nil {
-				protected = append([]byte(nil), source...)
+		if !inHTML && !updateMarkdownFence(string(line), &fenceMarker, &fenceLength) {
+			if text, offsets, ok := slowATXHeadingRawTextHTML(line); ok {
+				if protected == nil {
+					protected = bytes.Clone(source)
+				}
+				for _, offset := range offsets {
+					protected[start+offset] = '0'
+				}
+				textStart, _, _ := atxHeadingTextRange(line)
+				repairs = append(repairs, headingTextRepair{lineStart: start, text: text, offset: start + textStart})
+			} else if text, offset, ok := slowATXHeadingPunctuation(line); ok {
+				if protected == nil {
+					protected = bytes.Clone(source)
+				}
+				protected[start+offset] = '0'
+				textStart, _, _ := atxHeadingTextRange(line)
+				repairs = append(repairs, headingTextRepair{lineStart: start, text: text, offset: start + textStart})
 			}
-			for _, off := range htmlOffsets {
-				protected[start+off] = '0'
-			}
-			textStart, _, _ := atxHeadingTextRange(line)
-			repairs = append(repairs, headingTextRepair{ordinal: headingOrdinal, text: text, offset: start + textStart})
-			headingOrdinal++
-			previousLineCanBeSetextHeading = false
-		} else if text, punctOffset, ok := slowATXHeadingPunctuation(line); ok {
-			if protected == nil {
-				protected = append([]byte(nil), source...)
-			}
-			protected[start+punctOffset] = '0'
-			textStart, _, _ := atxHeadingTextRange(line)
-			repairs = append(repairs, headingTextRepair{ordinal: headingOrdinal, text: text, offset: start + textStart})
-			headingOrdinal++
-			previousLineCanBeSetextHeading = false
-		} else if isATXHeadingLine(line) {
-			headingOrdinal++
-			previousLineCanBeSetextHeading = false
-		} else if isSetextUnderlineLine(line) && previousLineCanBeSetextHeading {
-			headingOrdinal++
-			previousLineCanBeSetextHeading = false
-		} else {
-			previousLineCanBeSetextHeading = trimmed != ""
-		}
-
-		if end == len(source) {
-			break
 		}
 		start = end + 1
 	}
@@ -2973,37 +2939,35 @@ func parseAllIndentedDocument(source []byte, ctx *parseCtx) *Document {
 	if !ctx.shortcut("parseAllIndentedDocument") {
 		return nil
 	}
-	text := strings.TrimRight(string(source), "\n")
-	if text == "" {
-		return nil
-	}
-	lines := strings.Split(text, "\n")
-	sawContent := false
-	for _, line := range lines {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		if _, ok := stripIndentColumns(line, 4); !ok {
-			return nil
-		}
-		sawContent = true
-	}
-	if !sawContent {
-		return nil
-	}
-	stripped := make([]string, len(lines))
+	lines := strings.Split(strings.TrimRight(string(source), "\n"), "\n")
+	first, last := -1, -1
+	start, end := 0, 0
+	offset := 0
 	for i, line := range lines {
-		if content, ok := stripIndentColumns(line, 4); ok {
-			stripped[i] = content
-		} else {
-			stripped[i] = line
+		if trimMarkdownSpace(line) != "" {
+			if _, ok := stripIndentColumns(line, 4); !ok {
+				return nil
+			}
+			if first < 0 {
+				first, start = i, offset
+			}
+			last, end = i, min(offset+len(line)+1, len(source))
 		}
+		offset += len(line) + 1
+	}
+	if first < 0 {
+		return nil
+	}
+	var literal strings.Builder
+	for _, line := range lines[first : last+1] {
+		literal.WriteString(removeCodeColumns(line, 0, 4))
+		literal.WriteByte('\n')
 	}
 	code := &Node{
 		Type:    NodeCodeBlock,
-		Literal: strings.TrimRight(strings.Join(stripped, "\n"), "\n") + "\n",
+		Literal: literal.String(),
 		Attrs:   map[string]string{},
-		Range:   sourceRange(source, 0, len(source)),
+		Range:   sourceRange(source, start, end),
 	}
 	doc := &Document{Root: &Node{Type: NodeDocument, Children: []*Node{code}, Range: sourceRange(source, 0, len(source))}, Source: source}
 	doc.extractFrontmatterCtx(ctx)
@@ -3275,6 +3239,7 @@ func convertCodeBlock(bt *gotreesitter.BoundTree, n *gotreesitter.Node, typ stri
 	cb := newNodeFromTree(NodeCodeBlock, n)
 	cb.Attrs = make(map[string]string)
 	openColumn := 0
+	topLevel := isTopLevelCode(bt, n)
 	for i := 0; i < n.ChildCount(); i++ {
 		child := n.Child(i)
 		switch bt.NodeType(child) {
@@ -3297,23 +3262,24 @@ func convertCodeBlock(bt *gotreesitter.BoundTree, n *gotreesitter.Node, typ stri
 				cb.Attrs["highlights"] = highlights
 			}
 		case "code_fence_content":
-			cb.Literal = bt.NodeText(child)
-			if ctx.gfm() {
+			if topLevel || ctx.gfm() {
 				cb.Literal = codeLiteralWithoutContinuation(bt, child, source)
+			} else {
+				cb.Literal = string(source[child.StartByte():child.EndByte()])
 			}
 		}
 	}
 	if typ == "indented_code_block" {
-		if ctx.gfm() {
+		if topLevel || ctx.gfm() {
 			cb.Literal = gfmIndentedCode(bt, n, source)
 		} else {
 			cb.Literal = stripIndentedCodeBlock(bt.NodeText(n))
 		}
 	}
+	if typ == "fenced_code_block" && openColumn > 0 && openColumn <= 3 && topLevel {
+		cb.Literal = dedentFencedCode(cb.Literal, openColumn)
+	}
 	if ctx.gfm() {
-		if typ == "fenced_code_block" && openColumn > 0 && openColumn <= 3 && isTopLevelCode(bt, n) {
-			cb.Literal = dedentFencedCode(cb.Literal, openColumn)
-		}
 		return cb // a diagram fence is a code block in GFM
 	}
 	return codeBlockToDiagram(cb)
@@ -3476,19 +3442,40 @@ func repairProtectedHeadings(root *Node, repairs []headingTextRepair, source []b
 	if root == nil || len(repairs) == 0 {
 		return
 	}
-	headingOrdinal := 0
-	repairIndex := 0
+	byLine := make(map[int]headingTextRepair, len(repairs))
+	for _, repair := range repairs {
+		byLine[repair.lineStart] = repair
+	}
 	walkNodes(root, func(n *Node, parent *Node, index int) bool {
-		if n.Type != NodeHeading {
+		switch n.Type {
+		case NodeHTMLBlock, NodeCodeBlock, NodeDiagram:
+			// Scanner repairs may restore a raw block around a masked line.
+			// Its literal already came from the authored source.
+			first := sort.Search(len(repairs), func(i int) bool { return repairs[i].offset >= n.Range.StartByte })
+			for _, repair := range repairs[first:] {
+				if repair.offset+len(repair.text) > n.Range.EndByte {
+					break
+				}
+				delete(byLine, repair.lineStart)
+			}
+			return false
+		}
+		if n.Type != NodeHeading || n.Range.StartLine == 0 || n.Range.StartByte > len(source) || n.Range.StartByte < 0 {
 			return true
 		}
-		if repairIndex < len(repairs) && repairs[repairIndex].ordinal == headingOrdinal {
-			n.Children = parseInlineAt(repairs[repairIndex].text, source, repairs[repairIndex].offset, ctx)
-			repairIndex++
+		start := bytes.LastIndexByte(source[:n.Range.StartByte], '\n') + 1
+		repair, ok := byLine[start]
+		if ok && repair.offset >= n.Range.StartByte && repair.offset+len(repair.text) <= n.Range.EndByte {
+			n.Children = parseInlineAt(repair.text, source, repair.offset, ctx)
+			delete(byLine, start)
 		}
-		headingOrdinal++
 		return true
 	})
+	for _, repair := range repairs {
+		if _, unmatched := byLine[repair.lineStart]; unmatched {
+			appendParseErrorDiagnostic(ctx, source, repair.lineStart, repair.offset+len(repair.text), "could not restore protected heading text")
+		}
+	}
 }
 
 // convertBlock recursively converts a block-level tree-sitter node into an AST Node.
@@ -3527,7 +3514,9 @@ func fallbackErrorBlock(n *gotreesitter.Node, source []byte, ctx *parseCtx) *Nod
 		document := &Node{Type: NodeDocument, Range: sourceRange(source, start, end)}
 		for _, chunk := range chunks {
 			piece := source[chunk.start:chunk.end]
-			parsed := parseDocumentCtx(piece, ctx)
+			childCtx, finish := childParse(ctx, chunk.start == 0)
+			parsed := parseDocumentCtx(piece, childCtx)
+			finish()
 			if parsed == nil || parsed.Root == nil {
 				appendParseErrorDiagnostic(ctx, source, chunk.start, chunk.end, "unrecognized block syntax")
 				document.Children = append(document.Children, &Node{
@@ -4040,10 +4029,7 @@ func convertBlockCtx(bt *gotreesitter.BoundTree, n *gotreesitter.Node, source []
 		return convertTableCtx(bt, n, source, ctx)
 
 	case "html_block":
-		raw := bt.NodeText(n)
-		if ctx.gfm() {
-			raw = string(source[n.StartByte():n.EndByte()])
-		}
+		raw := string(source[n.StartByte():n.EndByte()])
 		if !ctx.gfm() {
 			// Markdown++ treats a standalone self-closing inline tag as a
 			// paragraph. Keep that distinction when the block grammar
@@ -5577,7 +5563,7 @@ func appendRecoveredBlockText(nodes *[]*Node, text string, source []byte, offset
 	}
 	// The recovery parse reads the text in the profile of the document and
 	// spends the document's budget.
-	recoverCtx := &parseCtx{suppressLooseRecovery: true}
+	recoverCtx := &parseCtx{suppressLooseRecovery: true, inFragment: true}
 	if ctx != nil {
 		recoverCtx.profile = ctx.profile
 		recoverCtx.budget = ctx.budget

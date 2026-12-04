@@ -91,3 +91,7 @@ func (c *parseCtx) shortcut(entry string) bool {
 func (c *parseCtx) gfm() bool {
 	return c != nil && c.profile == ProfileGFM
 }
+
+func (c *parseCtx) allowsFrontmatter() bool {
+	return c == nil || !c.inFragment && !c.gfm()
+}

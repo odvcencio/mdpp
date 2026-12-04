@@ -2,7 +2,10 @@ package mdpp
 
 import (
 	"bytes"
+	"sort"
 	"strings"
+
+	"github.com/odvcencio/gotreesitter"
 )
 
 // In the GFM profile the grammar is the only reader of blocks. The grammar does
@@ -49,18 +52,40 @@ type gfmHTMLBlock struct {
 // gfmHTMLBlocks scans the top-level lines of source for HTML blocks. It builds
 // no nodes.
 func gfmHTMLBlocks(lines []sourceLine) []gfmHTMLBlock {
+	return scanMarkdownHTMLBlocks(lines, true)
+}
+
+// markdownHTMLBlockEnds indexes literal HTML by its opening and final lines.
+func markdownHTMLBlockEnds(source []byte, lines []sourceLine) map[int]int {
+	if !containsHTMLBlockStart(source) {
+		return nil
+	}
+	ends := make(map[int]int)
+	for _, block := range scanMarkdownHTMLBlocks(lines, false) {
+		ends[block.first] = block.last
+	}
+	return ends
+}
+
+func scanMarkdownHTMLBlocks(lines []sourceLine, gfm bool) []gfmHTMLBlock {
 	var out []gfmHTMLBlock
 	var fenceMarker byte
 	var fenceLength int
 	atBlockStart := true
 	for i := 0; i < len(lines); {
 		line := lines[i].text
+		wasFenced := fenceMarker != 0
 		kind := ""
-		if !updateMarkdownFence(line, &fenceMarker, &fenceLength) {
-			kind = htmlBlockStart(line, atBlockStart, true)
+		fenced := updateMarkdownFence(line, &fenceMarker, &fenceLength)
+		if !fenced {
+			kind = htmlBlockStart(line, atBlockStart, gfm)
 		}
 		if kind == "" {
-			atBlockStart = trimMarkdownSpace(line) == ""
+			atBlockStart = trimMarkdownSpace(line) == "" || wasFenced && fenceMarker == 0
+			if !gfm && !fenced {
+				fence, name, _ := splitContainerOpenLine(line)
+				atBlockStart = atBlockStart || fence > 0 && (name != "" || trimMarkdownSpace(line[fence:]) == "")
+			}
 			i++
 			continue
 		}
@@ -118,7 +143,10 @@ func gfmHTMLBlockHazards(source []byte, root *Node) []Diagnostic {
 	var out []Diagnostic
 	lines := sourceLines(source)
 	for _, block := range gfmHTMLBlocks(lines) {
-		if !covered(block.start, block.end) {
+		opening := lines[block.first].text
+		_, tag := leadingColumns(opening)
+		tagStart := block.start + len(opening) - len(tag)
+		if !covered(tagStart, block.end) {
 			out = append(out, Diagnostic{
 				Code:     DiagHTMLBlockUnread,
 				Severity: SeverityWarning,
@@ -340,47 +368,206 @@ func containsFold(line, lowerNeedle string) bool {
 	return len(lowerNeedle) > 0 && strings.Contains(strings.ToLower(line), lowerNeedle)
 }
 
-// The bundled block scanner predates textarea as a CommonMark raw-text
-// block. Give it an equal-width spelling it recognizes, then read HTML
-// literals from the authored source by byte range.
-func protectGFMRawTextBlocks(source []byte) ([]byte, []gfmHTMLBlock) {
-	if !containsHTMLBlockStart(source) {
+// The block scanner treats textarea as an ordinary HTML tag. Give raw
+// textarea blocks its recognized script spelling without moving byte ranges.
+func protectRawTextareaBlocks(source []byte, frontmatterEnd int, gfm bool) ([]byte, []gfmHTMLBlock) {
+	body := source[frontmatterEnd:]
+	if !containsHTMLBlockStart(body) {
 		return source, nil
 	}
-	lines := sourceLines(source)
-	blocks := gfmHTMLBlocks(lines)
+	lines := sourceLines(body)
+	blocks := scanMarkdownHTMLBlocks(lines, gfm)
 	var protected []byte
-	for _, block := range blocks {
+	for i := range blocks {
+		block := &blocks[i]
 		line := lines[block.first]
+		block.start += frontmatterEnd
+		block.end += frontmatterEnd
 		_, rest := leadingColumns(line.text)
-		const opener = "<textarea"
-		if len(rest) < len(opener) || !strings.EqualFold(rest[:len(opener)], opener) || !htmlTagBoundary(rest, len(opener)) {
-			continue
-		}
-		if protected == nil {
-			protected = bytes.Clone(source)
-		}
-		start := line.start + len(line.text) - len(rest)
-		copy(protected[start:], "<script  ")
-		body := asciiLower(string(source[start+len(opener) : block.end]))
-		end := strings.Index(body, "</textarea>")
-		before := body
-		if end >= 0 {
-			before = body[:end]
-			copy(protected[start+len(opener)+end:], "</script>  ")
-		}
-		for at := 0; at < len(before); {
-			i := strings.Index(before[at:], "</script>")
-			if i < 0 {
-				break
-			}
-			pos := at + i
-			protected[start+len(opener)+pos+3] = 'x'
-			at = pos + len("</script>")
+		if textareaOpener(rest) {
+			start := frontmatterEnd + line.start + len(line.text) - len(rest)
+			protected = maskTextareaBlock(source, protected, start, block.end)
 		}
 	}
 	if protected != nil {
 		return protected, blocks
 	}
 	return source, blocks
+}
+
+// rawHTMLBeforeAlerts fills the gaps in the physical-line HTML scan using
+// the block grammar. It is needed only when a raw tag follows a container
+// prefix or enough indentation that the physical line could be indented code.
+func rawHTMLBeforeAlerts(source []byte, lines []sourceLine, ends map[int]int, budget *parseBudget) map[int]int {
+	needsTree := false
+	for _, line := range lines {
+		at := strings.IndexByte(line.text, '<')
+		if at >= 0 && (at > 3 || trimMarkdownSpace(line.text[:at]) != "") && rawHTMLTag(line.text[at:]) != "" {
+			needsTree = true
+			break
+		}
+	}
+	if !needsTree {
+		return ends
+	}
+	tree, err := parsePooledWithBudget(blockLang(), nil, source, budget, 0)
+	if tree != nil {
+		defer tree.Release()
+		budget.noteTreeStop(tree)
+	}
+	if err != nil || tree == nil || !budget.check() {
+		return ends
+	}
+	bound := gotreesitter.Bind(tree)
+	var visit func(*gotreesitter.Node)
+	visit = func(node *gotreesitter.Node) {
+		if node == nil || !budget.check() {
+			return
+		}
+		start, end := int(node.StartByte()), int(node.EndByte())
+		tag := ""
+		if bound.NodeType(node) == "html_block" || node.IsError() {
+			tag = rawHTMLTag(string(source[start:min(len(source), start+10)]))
+		}
+		if tag != "" && (bound.NodeType(node) == "html_block" || tag == "textarea") {
+			if tag == "textarea" {
+				if limit, nested := nestedTextareaLimit(source, node, bound); nested {
+					end = limit
+				}
+			}
+			closing := "</" + tag + ">"
+			limit := asciiLower(string(source[start:end]))
+			if closeAt := strings.Index(limit, closing); closeAt >= 0 {
+				end = start + closeAt + len(closing)
+			}
+			first := sort.Search(len(lines), func(i int) bool { return lines[i].next > start })
+			last := sort.Search(len(lines), func(i int) bool { return lines[i].start >= end }) - 1
+			if last >= first {
+				if ends == nil {
+					ends = make(map[int]int)
+				}
+				ends[first] = max(ends[first], last)
+			}
+			return
+		}
+		for _, child := range node.Children() {
+			visit(child)
+		}
+	}
+	visit(bound.RootNode())
+	return ends
+}
+
+func rawHTMLTag(text string) string {
+	if len(text) == 0 || text[0] != '<' {
+		return ""
+	}
+	for _, tag := range rawTextHTMLTags {
+		end := 1 + len(tag)
+		if len(text) >= end && strings.EqualFold(text[1:end], tag) && htmlTagBoundary(text, end) {
+			return tag
+		}
+	}
+	return ""
+}
+
+// The first syntax tree identifies which textarea openers own a block inside
+// a list item or quote. Paragraph text and code spans cannot claim the repair.
+func protectNestedTextareaBlocks(source []byte, tree *gotreesitter.BoundTree, budget *parseBudget) []byte {
+	if !bytes.ContainsRune(source, '<') || !containsFold(string(source), "<textarea") {
+		return source
+	}
+	var protected []byte
+	var visit func(*gotreesitter.Node)
+	visit = func(node *gotreesitter.Node) {
+		if node == nil || !budget.check() {
+			return
+		}
+		start := int(node.StartByte())
+		kind := tree.NodeType(node)
+		if (kind == "html_block" || node.IsError()) && textareaOpener(string(source[start:])) {
+			if limit, nested := nestedTextareaLimit(source, node, tree); nested {
+				protected = maskTextareaBlock(source, protected, start, limit)
+				return
+			}
+		}
+		for _, child := range node.Children() {
+			visit(child)
+		}
+	}
+	visit(tree.RootNode())
+	if protected != nil {
+		return protected
+	}
+	return source
+}
+
+func nestedTextareaLimit(source []byte, node *gotreesitter.Node, tree *gotreesitter.BoundTree) (int, bool) {
+	limit, quoteDepth, nested := len(source), 0, false
+	for parent := node.Parent(); parent != nil; parent = parent.Parent() {
+		switch tree.NodeType(parent) {
+		case "list_item":
+			limit = min(limit, int(parent.EndByte()))
+			nested = true
+		case "block_quote":
+			quoteDepth++
+			nested = true
+		}
+	}
+	if quoteDepth > 0 {
+		limit = textareaQuoteEnd(source, int(node.StartByte()), limit, quoteDepth)
+	}
+	return limit, nested
+}
+
+func textareaQuoteEnd(source []byte, start, limit, quoteDepth int) int {
+	for at := start; at < limit; {
+		next := bytes.IndexByte(source[at:limit], '\n')
+		if next < 0 {
+			break
+		}
+		next += at + 1
+		prefix := source[next:limit]
+		for i := 0; i < quoteDepth; i++ {
+			prefix = bytes.TrimLeft(prefix, " \t")
+			if len(prefix) == 0 || prefix[0] != '>' {
+				return next
+			}
+			prefix = prefix[1:]
+		}
+		at = next
+	}
+	return limit
+}
+
+const textareaOpenTag = "<textarea"
+
+func textareaOpener(text string) bool {
+	return len(text) >= len(textareaOpenTag) &&
+		strings.EqualFold(text[:len(textareaOpenTag)], textareaOpenTag) && htmlTagBoundary(text, len(textareaOpenTag))
+}
+
+func maskTextareaBlock(source, protected []byte, start, limit int) []byte {
+	bodyStart := start + len(textareaOpenTag)
+	if bodyStart > limit {
+		return protected
+	}
+	if protected == nil {
+		protected = bytes.Clone(source)
+	}
+	copy(protected[start:], "<script  ")
+	body := asciiLower(string(source[bodyStart:limit]))
+	if end := strings.Index(body, "</textarea>"); end >= 0 {
+		copy(protected[bodyStart+end:], "</script>  ")
+		body = body[:end]
+	}
+	for at := 0; at < len(body); {
+		i := strings.Index(body[at:], "</script>")
+		if i < 0 {
+			break
+		}
+		protected[bodyStart+at+i+3] = 'x'
+		at += i + len("</script>")
+	}
+	return protected
 }

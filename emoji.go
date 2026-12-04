@@ -16,9 +16,9 @@ import (
 var emojiPattern = regexp.MustCompile(`:([a-z0-9_+-]+):`)
 
 // processEmojiShortcodes replaces :shortcode: with emoji nodes.
-func processEmojiShortcodes(root *Node) {
+func processEmojiShortcodes(root *Node, source []byte) {
 	table := loadEmojiTable()
-	processInlinePattern(root, emojiPattern, func(match []string) *Node {
+	processInlinePattern(root, source, emojiPattern, ":", ":", func(match []string) *Node {
 		if len(match) < 2 {
 			return textNode(match[0])
 		}

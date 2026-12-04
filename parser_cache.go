@@ -127,6 +127,11 @@ type parseCtx struct {
 	profile    ParseProfile
 	inlineRefs map[string]linkRefDef
 	cache      *parseCache
+	// Child parsers share the document budget. Only the document's first
+	// fragment can read frontmatter, and link definitions are resolved
+	// after the child trees have been assembled.
+	inFragment          bool
+	deferReferenceLinks bool
 	// suppressLooseRecovery prevents recursive loose-block reparsing when
 	// a recovery parse itself produces loose fallback text.
 	suppressLooseRecovery bool
@@ -191,6 +196,7 @@ const (
 	roleParagraph uint8 = 1 + iota
 	roleHeading
 	roleChunk
+	roleDocumentStartChunk
 	roleBodyDoc
 )
 
@@ -209,7 +215,8 @@ type cacheEntry struct {
 	root *Node
 	// children is set for chunk/body-doc entries: the flat child list that
 	// should be emitted into the parent.
-	children []*Node
+	children    []*Node
+	linkRefDefs map[string]linkRefDef
 	// baseStart is the byte offset in the source that produced this entry
 	// where the cached subtree was originally rooted. Reusers compute
 	// delta = newStart - baseStart and shift ranges accordingly.

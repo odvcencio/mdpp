@@ -73,12 +73,12 @@ func isComponentName(name string) bool {
 // processComponents reinterprets uppercase-led inline tags as NodeComponent.
 // It runs three sub-passes: the self-closing-in-text rewrite, the
 // self-closing-HTMLInline rewrite, and the paired-HTMLInline fold.
-func processComponents(root *Node) {
+func processComponents(root *Node, source []byte) {
 	if root == nil {
 		return
 	}
 	// 1. Self-closing components that arrived as Text (props with braces).
-	processInlinePattern(root, componentSelfClosingRe, func(match []string) *Node {
+	processInlinePattern(root, source, componentSelfClosingRe, "<", "/>", func(match []string) *Node {
 		name := match[1]
 		if !isComponentName(name) {
 			return nil // leave lowercase tags as text
@@ -202,11 +202,11 @@ func matchingCloseIndex(children []*Node, openIdx int, name string) int {
 // NodeExpression leaves. It runs after processComponents so a component's props
 // (stored as an opaque string on the NodeComponent, not as children) are never
 // scanned for expressions.
-func processExpressions(root *Node) {
+func processExpressions(root *Node, source []byte) {
 	if root == nil {
 		return
 	}
-	processInlinePattern(root, expressionRe, func(match []string) *Node {
+	processInlinePattern(root, source, expressionRe, "{", "}", func(match []string) *Node {
 		return &Node{Type: NodeExpression, Literal: match[1]}
 	})
 }

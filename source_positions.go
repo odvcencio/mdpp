@@ -187,7 +187,15 @@ func remapLoweredRanges(doc *Document, inserts []int, original []byte) {
 			return
 		}
 		seen[n] = true
-		n.Range = mapRange(n.Range)
+		before := n.Range
+		n.Range = mapRange(before)
+		// Raw block nodes that directly cover source must retain that
+		// literal when synthetic line prefixes and blanks are removed.
+		if n.Type == NodeHTMLBlock && before.StartLine != 0 && before.StartByte >= 0 &&
+			before.EndByte >= before.StartByte && before.EndByte <= len(doc.Source) &&
+			n.Literal == string(doc.Source[before.StartByte:before.EndByte]) {
+			n.Literal = string(original[n.Range.StartByte:n.Range.EndByte])
+		}
 		for _, c := range n.Children {
 			walk(c)
 		}
