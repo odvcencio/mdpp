@@ -49,6 +49,12 @@ var htmlInlineOpenRe = regexp.MustCompile(`^<([A-Za-z][A-Za-z0-9_.-]*)((?:\s[^<>
 // htmlInlineCloseRe matches an HTMLInline literal that is a single closing tag.
 var htmlInlineCloseRe = regexp.MustCompile(`^</([A-Za-z][A-Za-z0-9_.-]*)\s*>$`)
 
+// htmlBlockSelfClosingComponentRe matches a standalone HTMLBlock literal that
+// consists solely of one self-closing uppercase component tag (for example
+// `<Counter initial={3}/>\n` or `<Box/>\n`), which CommonMark HTML block type 7
+// classifies as an HTML block rather than a paragraph.
+var htmlBlockSelfClosingComponentRe = regexp.MustCompile(`^<(` + componentNamePat + `)((?:\s[^<>]*?)?)\s*/>$`)
+
 // expressionRe matches a single-level `{expr}` interpolation inside one Text
 // node. The inner group is non-empty and contains no braces, so `{}` is left
 // alone and nested braces match the innermost pair.
@@ -81,7 +87,8 @@ func processComponents(root *Node) {
 	})
 
 	// 2 & 3. HTMLInline-based components (self-closing void tags and paired
-	// open/close runs). These need sibling context, so they walk node lists.
+	// open/close runs) and standalone HTMLBlock self-closing uppercase
+	// components. These need sibling context, so they walk node lists.
 	walkNodes(root, func(n *Node, parent *Node, index int) bool {
 		if len(n.Children) > 0 {
 			n.Children = foldComponentChildren(n.Children)
@@ -99,15 +106,35 @@ func newComponentNode(name, props string) *Node {
 	return c
 }
 
-// foldComponentChildren rewrites a single node's child slice: self-closing
-// uppercase HTMLInline tags become NodeComponent leaves, and a matching
-// uppercase <Name>…</Name> HTMLInline pair (with depth handling for same-name
-// nesting) becomes a NodeComponent wrapping the folded inner children.
+// foldComponentChildren rewrites a single node's child slice: standalone
+// self-closing uppercase HTMLBlock tags become Paragraph-wrapped NodeComponents,
+// self-closing uppercase HTMLInline tags become NodeComponent leaves, and a
+// matching uppercase <Name>…</Name> HTMLInline pair (with depth handling for
+// same-name nesting) becomes a NodeComponent wrapping the folded inner children.
 func foldComponentChildren(children []*Node) []*Node {
 	out := make([]*Node, 0, len(children))
 	for i := 0; i < len(children); i++ {
 		child := children[i]
-		if child == nil || child.Type != NodeHTMLInline {
+		if child == nil {
+			out = append(out, child)
+			continue
+		}
+		if child.Type == NodeHTMLBlock {
+			if m := htmlBlockSelfClosingComponentRe.FindStringSubmatch(strings.TrimSpace(child.Literal)); m != nil {
+				comp := newComponentNode(m[1], strings.TrimSpace(m[2]))
+				comp.Range = child.Range
+				para := &Node{
+					Type:     NodeParagraph,
+					Range:    child.Range,
+					Children: []*Node{comp},
+				}
+				out = append(out, para)
+				continue
+			}
+			out = append(out, child)
+			continue
+		}
+		if child.Type != NodeHTMLInline {
 			out = append(out, child)
 			continue
 		}

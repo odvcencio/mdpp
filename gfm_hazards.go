@@ -50,15 +50,13 @@ type gfmHTMLBlock struct {
 // no nodes.
 func gfmHTMLBlocks(lines []sourceLine) []gfmHTMLBlock {
 	var out []gfmHTMLBlock
-	inFence := false
+	var fenceMarker byte
+	var fenceLength int
 	atBlockStart := true
 	for i := 0; i < len(lines); {
 		line := lines[i].text
-		if isMarkdownFenceLine(trimMarkdownSpace(line)) {
-			inFence = !inFence
-		}
 		kind := ""
-		if !inFence {
+		if !updateMarkdownFence(line, &fenceMarker, &fenceLength) {
 			kind = htmlBlockStart(line, atBlockStart, true)
 		}
 		if kind == "" {
@@ -141,10 +139,11 @@ func gfmBlockMisreads(source []byte, root *Node) []Diagnostic {
 	report := func(start, end int, message string) {
 		out = append(out, Diagnostic{Code: DiagBlockMisread, Severity: SeverityWarning, Message: message, Range: sourceRange(source, start, end)})
 	}
-	// Fences that the grammar still closes early after protection.
+	// Report a fence only when the resulting code node misses source that
+	// belongs to it. Length-aware protection can repair the scanner's read.
 	codeEnds := make(map[int]int)
-	for _, n := range root.Find(NodeCodeBlock) {
-		codeEnds[n.Range.StartByte] = n.Range.EndByte
+	for _, node := range root.Find(NodeCodeBlock) {
+		codeEnds[node.Range.StartByte] = node.Range.EndByte
 	}
 	reportFence := func(start, end int) {
 		if codeEnds[start] < end {
@@ -189,13 +188,11 @@ func gfmBlockMisreads(source []byte, root *Node) []Diagnostic {
 			return true
 		})
 	}
-	inFence := false
+	var fenceMarker byte
+	var fenceLength int
 	for i := 0; i+1 < len(lines); i++ {
 		indent, rest := leadingColumns(lines[i].text)
-		if indent <= 3 && isMarkdownFenceLine(rest) {
-			inFence = !inFence
-		}
-		if inFence || indent > 3 || !linkReferenceDefinitionLine(rest) || !isSetextUnderlineLine([]byte(lines[i+1].text)) {
+		if updateMarkdownFence(lines[i].text, &fenceMarker, &fenceLength) || indent > 3 || !linkReferenceDefinitionLine(rest) || !isSetextUnderlineLine([]byte(lines[i+1].text)) {
 			continue
 		}
 		for _, h := range headings {
@@ -206,6 +203,31 @@ func gfmBlockMisreads(source []byte, root *Node) []Diagnostic {
 		}
 	}
 	return out
+}
+
+// updateMarkdownFence advances a top-level code fence and reports whether
+// the line belongs to it, including the opening and closing delimiters.
+func updateMarkdownFence(line string, marker *byte, length *int) bool {
+	inFence := *marker != 0
+	indent, rest := leadingColumns(line)
+	if indent > 3 {
+		return inFence
+	}
+	c, n := fenceRun(rest)
+	if n < 3 {
+		return inFence
+	}
+	if !inFence {
+		if c == '`' && strings.ContainsRune(rest[n:], '`') {
+			return false
+		}
+		*marker, *length = c, n
+		return true
+	}
+	if c == *marker && n >= *length && strings.TrimLeft(rest[n:], " \t") == "" {
+		*marker, *length = 0, 0
+	}
+	return true
 }
 
 // leadingColumns returns the columns of indentation of a line (a tab counts to

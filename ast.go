@@ -58,11 +58,14 @@ const (
 
 // Node is a single element in the Markdown AST.
 type Node struct {
-	Type     NodeType
-	Children []*Node
-	Literal  string
-	Attrs    map[string]string
-	Range    Range
+	// referenceSuffix records the source spelling of an unresolved reference
+	// while its inline children are being parsed.
+	referenceSuffix *string
+	Type            NodeType
+	Children        []*Node
+	Literal         string
+	Attrs           map[string]string
+	Range           Range
 
 	// raw is the source text of a Text node whose Literal was decoded from it
 	// (escapes and entities), so that splitting at line ends uses source

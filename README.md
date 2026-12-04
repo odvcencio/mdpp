@@ -150,6 +150,10 @@ This body is Markdown.
 :::
 ```
 
+Nested directives can use different colon counts. Close each directive with
+the same number of colons as its opening fence. Directive-like lines inside
+a fenced code block stay as code.
+
 The parser and source editor use the same generated attribute grammar.
 `go generate .` rebuilds it from the Go DSL in `internal/grammarcompile`.
 
