@@ -46,3 +46,21 @@ func TestMalformedDirectiveAttributesWithholdEdits(t *testing.T) {
 		t.Fatal("malformed group offered an attribute edit")
 	}
 }
+
+func TestDirectiveEditCanClearAnUnquotedValue(t *testing.T) {
+	input := ":::note {label=before}\nBody\n:::\n"
+	doc := MustParse([]byte(input))
+	edit, err := EditDirectiveAttributes(doc, 0, map[string]string{"label": ""})
+	if err != nil {
+		t.Fatal(err)
+	}
+	edited := MustParse([]byte(edit.NewText + input[edit.Range.EndByte:]))
+	node := edited.Root.Find(NodeContainerDirective)[0]
+	var attrs map[string]string
+	if err := json.Unmarshal([]byte(node.Attr("attrs")), &attrs); err != nil || !edited.StructureCertified() {
+		t.Fatalf("clearing the attribute made %q invalid: %v, %+v", edit.NewText, err, edited.Diagnostics())
+	}
+	if value, ok := attrs["label"]; !ok || value != "" {
+		t.Fatalf("label = %q, present %v", value, ok)
+	}
+}

@@ -97,10 +97,13 @@ func latexMathGrammar() *grammargen.Grammar {
 		grammargen.Field("name", grammargen.Sym("command_name")),
 	))
 
-	// Command name token: \letters
+	// A control word or a single-character control symbol.
 	g.Define("command_name", grammargen.Token(grammargen.Seq(
 		grammargen.Str("\\"),
-		grammargen.Repeat1(grammargen.Pat(`[a-zA-Z]`)),
+		grammargen.Choice(
+			grammargen.Repeat1(grammargen.Pat(`[a-zA-Z]`)),
+			grammargen.Pat(`[{},;:!%#$&_ ]`),
+		),
 	)))
 
 	// Single char atom (for bare ^x or _x)
@@ -170,7 +173,9 @@ var latexSymbols = map[string]string{
 	`\ell`: "ℓ", `\hbar`: "ℏ", `\Re`: "ℜ", `\Im`: "ℑ",
 	// Spacing
 	`\quad`: "\u2003", `\qquad`: "\u2003\u2003",
-	`\,`: "\u2009", `\;`: "\u2005", `\!`: "",
+	`\,`: "\u2009", `\:`: "\u205f", `\;`: "\u2005", `\!`: "", `\ `: "\u00a0",
+	// Literal characters that otherwise carry TeX syntax.
+	`\{`: "{", `\}`: "}", `\%`: "%", `\#`: "#", `\$`: "$", `\&`: "&", `\_`: "_",
 }
 
 // renderLatexMath parses a LaTeX math string and returns HTML.
@@ -181,12 +186,20 @@ func renderLatexMath(src string) string {
 		return html.EscapeString(src)
 	}
 
-	tree, err := parsePooled(lang, nil, []byte(src))
-	if err != nil || tree == nil {
+	source := []byte(src)
+	tree, err := parsePooledWithBudget(lang, nil, source, newParseBudget(nil, len(source), ParseOptions{}), 0)
+	if tree != nil {
+		defer tree.Release()
+	}
+	if err != nil || tree == nil || tree.ParseStoppedEarly() {
 		return html.EscapeString(src)
 	}
 
 	root := tree.RootNode()
+	if root == nil || root.HasErrorOrMissing() ||
+		strings.TrimSpace(src[:root.StartByte()]) != "" || strings.TrimSpace(src[root.EndByte():]) != "" {
+		return html.EscapeString(src)
+	}
 	return renderLatexNode(root, lang, src)
 }
 
@@ -247,7 +260,7 @@ func renderLatexCommand(node *gotreesitter.Node, lang *gotreesitter.Language, sr
 func renderLatexCommandWithArgs(name string, arg1Node, arg2Node *gotreesitter.Node, lang *gotreesitter.Language, src string) string {
 	if arg1Node == nil {
 		if sym, ok := latexSymbols[name]; ok {
-			return sym
+			return html.EscapeString(sym)
 		}
 		return html.EscapeString(name)
 	}

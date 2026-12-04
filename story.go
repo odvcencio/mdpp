@@ -533,7 +533,7 @@ func EditDirectiveAttributes(doc *Document, start int, changes map[string]string
 				if strings.ContainsAny(value, "'\\") {
 					return SourceEdit{}, fmt.Errorf("cannot preserve single quotes for attribute %q", a.key)
 				}
-			} else if strings.ContainsAny(value, " \t{}\"'") {
+			} else if value == "" || strings.ContainsAny(value, " \t{}\"'") {
 				text = strconv.Quote(value)
 			}
 			edits = append(edits, SourceEdit{sourceRange(doc.Source, a.start, a.end), text})
