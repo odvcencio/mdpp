@@ -61,7 +61,7 @@ func TestReviewGFMFenceLoweringStillDetectsRealHTML(t *testing.T) {
 	}
 }
 
-func TestReviewGFMFenceLoweringIndentedCloserReportsGrammarLimit(t *testing.T) {
+func TestGFMFenceProtectionKeepsIndentedCloserInCode(t *testing.T) {
 	src := "```\n    ```\n<script>\nhello\n</script>\nworld\n```\n"
 	lowered, inserts := gfmLowerSource([]byte(src))
 	if len(inserts) != 0 || string(lowered) != src {
@@ -71,13 +71,12 @@ func TestReviewGFMFenceLoweringIndentedCloserReportsGrammarLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	found := false
-	for _, d := range doc.Diagnostics() {
-		if d.Code == DiagBlockMisread {
-			found = true
-		}
+	nodes := doc.Root.Find(NodeCodeBlock)
+	if len(nodes) != 1 || nodes[0].Range.EndByte != len(src) ||
+		nodes[0].Literal != "    ```\n<script>\nhello\n</script>\nworld\n" {
+		t.Fatalf("indented marker cut off code: %s", DumpTreeForSnapshot(doc.Root))
 	}
-	if !found {
-		t.Errorf("missing documented indented-fence warning: %v", doc.Diagnostics())
+	if !doc.StructureCertified() {
+		t.Errorf("the repaired code block has diagnostics: %v", doc.Diagnostics())
 	}
 }

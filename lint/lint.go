@@ -162,11 +162,7 @@ func fixesPreserveRenderedMeaning(before *mdpp.Document, diagnostics []Diagnosti
 	if !ok {
 		return false
 	}
-	after, err := mdpp.Parse(fixed)
-	if err != nil || after == nil || after.Root == nil {
-		return false
-	}
-	return mdppfmt.PreservesMeaning(before.Source, fixed)
+	return mdppfmt.PreservesMeaningWithOptions(before.Source, fixed, before.ParseOptions())
 }
 
 func applyLintTextEdits(source []byte, edits []TextEdit) ([]byte, bool) {
@@ -684,7 +680,7 @@ var (
 )
 
 func normalizeLabel(label string) string {
-	return strings.Join(strings.Fields(strings.ToLower(strings.Trim(label, "[]"))), " ")
+	return mdpp.NormalizeLinkLabel(label)
 }
 
 func linkDestinationRange(src []byte, nodeRange mdpp.Range) (mdpp.Range, bool) {

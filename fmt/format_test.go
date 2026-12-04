@@ -364,7 +364,7 @@ func assertFormatMeaning(t *testing.T, source []byte) {
 			t.Fatal("meaning guard returned output different from its input")
 		}
 	}
-	if difference := meaningDifference(source, formatted); difference != "" {
+	if difference := meaningDifference(source, formatted, mdpp.ParseOptions{}); difference != "" {
 		t.Fatalf("formatted output changed meaning: %s", difference)
 	}
 	twice, err := Format(formatted)
@@ -411,7 +411,7 @@ func FuzzFormat(f *testing.F) {
 			}
 			return
 		}
-		if difference := meaningDifference(src, got); difference != "" {
+		if difference := meaningDifference(src, got, mdpp.ParseOptions{}); difference != "" {
 			t.Fatalf("Format changed meaning (%s):\ninput: %q\noutput: %q", difference, src, got)
 		}
 		got2, err := Format(got)

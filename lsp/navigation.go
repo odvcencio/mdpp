@@ -93,7 +93,7 @@ func (s *Server) references(params ReferenceParams) ([]Location, error) {
 				locs = append(locs, anchorReferenceLocations(open.URI, source, index, id)...)
 				return dedupeLocations(locs), nil
 			}
-			if label := referenceLabelForNode(source, n); label != "" {
+			if label := referenceLabelForNode(source, index, n); label != "" {
 				return linkReferenceLocations(open.URI, source, index, label, params.Context.IncludeDeclaration), nil
 			}
 		case mdpp.NodeFootnoteRef, mdpp.NodeFootnoteDef:
@@ -159,8 +159,8 @@ func (s *Server) documentSymbols(params DocumentSymbolParams) []DocumentSymbol {
 		out = append(out, DocumentSymbol{
 			Name:           "frontmatter",
 			Kind:           symbolKindFile,
-			Range:          index.RangeToLSP(fm.Range),
-			SelectionRange: index.RangeToLSP(fm.Range),
+			Range:          index.parsedRangeToLSP(fm.Range),
+			SelectionRange: index.parsedRangeToLSP(fm.Range),
 		})
 	}
 
@@ -236,7 +236,7 @@ func (s *Server) rename(params RenameParams) (*WorkspaceEdit, error) {
 		oldSlug := strings.TrimPrefix(target.oldText, "#")
 		newSlug := mdpp.Slugify(params.NewName)
 		if h := findHeadingByID(doc.Root, oldSlug); h != nil {
-			if start, end, ok := headingTextRange(source, h.Range); ok {
+			if start, end, ok := headingTextRange(source, index.originalRange(h.Range)); ok {
 				edits = append(edits, TextEdit{Range: index.RangeToLSP(lspSourceRange(source, start, end)), NewText: params.NewName})
 			}
 		}
@@ -266,17 +266,17 @@ func renameTarget(source []byte, index *LineIndex, offset int, path []*mdpp.Node
 		n := path[i]
 		switch n.Type {
 		case mdpp.NodeHeading:
-			start, end, ok := headingTextRange(source, n.Range)
+			start, end, ok := headingTextRange(source, index.originalRange(n.Range))
 			if !ok {
 				return renameTargetInfo{}, false
 			}
 			return renameTargetInfo{kind: "heading", oldText: n.Text(), selection: lspSourceRange(source, start, end)}, true
 		case mdpp.NodeLink:
 			if href := n.Attr("href"); strings.HasPrefix(href, "#") {
-				return renameTargetInfo{kind: "heading-link", oldText: href, selection: n.Range}, true
+				return renameTargetInfo{kind: "heading-link", oldText: href, selection: index.originalRange(n.Range)}, true
 			}
-			if label := referenceLabelForNode(source, n); label != "" {
-				return renameTargetInfo{kind: "link-ref", oldText: label, selection: n.Range}, true
+			if label := referenceLabelForNode(source, index, n); label != "" {
+				return renameTargetInfo{kind: "link-ref", oldText: label, selection: index.originalRange(n.Range)}, true
 			}
 		case mdpp.NodeFootnoteRef, mdpp.NodeFootnoteDef:
 			id := n.Attr("id")
@@ -303,8 +303,8 @@ func appendStructuralSymbols(n *mdpp.Node, index *LineIndex, out *[]DocumentSymb
 			Name:           n.Text(),
 			Detail:         "h" + strconvItoa(n.Level()),
 			Kind:           symbolKindNamespace,
-			Range:          index.RangeToLSP(n.Range),
-			SelectionRange: index.RangeToLSP(n.Range),
+			Range:          index.parsedRangeToLSP(n.Range),
+			SelectionRange: index.parsedRangeToLSP(n.Range),
 		}
 		level := n.Level()
 		for len(*headingStack) >= level && len(*headingStack) > 0 {
@@ -334,8 +334,8 @@ func addFlatSymbol(out *[]DocumentSymbol, index *LineIndex, n *mdpp.Node, name s
 		Name:           name,
 		Detail:         detail,
 		Kind:           kind,
-		Range:          index.RangeToLSP(n.Range),
-		SelectionRange: index.RangeToLSP(n.Range),
+		Range:          index.parsedRangeToLSP(n.Range),
+		SelectionRange: index.parsedRangeToLSP(n.Range),
 	})
 }
 
@@ -345,12 +345,12 @@ func documentPositionContext(open *OpenDocument, pos Position) (*mdpp.Document, 
 	if !ok {
 		return nil, nil, nil, 0, 0, nil, errors.New("position is outside the document")
 	}
-	path := nodePathAt(doc.Root, offset, len(source))
+	path := nodePathAt(doc.Root, index.parsedOffset(offset), len(doc.Source))
 	return doc, source, index, version, offset, path, nil
 }
 
 func nodeLocation(uri DocumentURI, index *LineIndex, n *mdpp.Node) Location {
-	return Location{URI: uri, Range: index.RangeToLSP(n.Range)}
+	return Location{URI: uri, Range: index.parsedRangeToLSP(n.Range)}
 }
 
 func linkDefinitionLocation(uri DocumentURI, doc *mdpp.Document, source []byte, index *LineIndex, n *mdpp.Node) (Location, bool) {
@@ -359,7 +359,7 @@ func linkDefinitionLocation(uri DocumentURI, doc *mdpp.Document, source []byte, 
 			return nodeLocation(uri, index, h), true
 		}
 	}
-	label := referenceLabelForNode(source, n)
+	label := referenceLabelForNode(source, index, n)
 	if label == "" {
 		return Location{}, false
 	}
@@ -371,14 +371,14 @@ func linkDefinitionLocation(uri DocumentURI, doc *mdpp.Document, source []byte, 
 	return Location{URI: uri, Range: index.RangeToLSP(r)}, true
 }
 
-func referenceLabelForNode(source []byte, n *mdpp.Node) string {
+func referenceLabelForNode(source []byte, index *LineIndex, n *mdpp.Node) string {
 	if n == nil || n.Type != mdpp.NodeLink {
 		return ""
 	}
 	if ref := n.Attr("ref"); ref != "" {
 		return ref
 	}
-	start, end, ok := rangeBounds(source, n.Range)
+	start, end, ok := rangeBounds(source, index.originalRange(n.Range))
 	if !ok {
 		return ""
 	}
@@ -727,7 +727,7 @@ func dedupeTextEdits(in []TextEdit) []TextEdit {
 }
 
 func normalizeLSPLabel(label string) string {
-	return strings.Join(strings.Fields(strings.ToLower(strings.Trim(label, "[]"))), " ")
+	return mdpp.NormalizeLinkLabel(label)
 }
 
 func lspSourceRange(source []byte, start int, end int) mdpp.Range {
@@ -763,7 +763,7 @@ func lspSourceRange(source []byte, start int, end int) mdpp.Range {
 }
 
 func foldingRangeForNode(index *LineIndex, n *mdpp.Node, kind string) (FoldingRange, bool) {
-	r := index.RangeToLSP(n.Range)
+	r := index.parsedRangeToLSP(n.Range)
 	endLine := r.End.Line
 	if endLine > 0 && r.End.Character == 0 {
 		endLine--
@@ -781,11 +781,11 @@ func headingFoldingRanges(doc *mdpp.Document, index *LineIndex) []FoldingRange {
 	headings := doc.Root.Find(mdpp.NodeHeading)
 	var out []FoldingRange
 	for i, h := range headings {
-		start := index.RangeToLSP(h.Range).Start.Line
+		start := index.parsedRangeToLSP(h.Range).Start.Line
 		endLine := uint32(len(index.lineStarts) - 1)
 		for j := i + 1; j < len(headings); j++ {
 			if headings[j].Level() <= h.Level() {
-				next := index.RangeToLSP(headings[j].Range).Start.Line
+				next := index.parsedRangeToLSP(headings[j].Range).Start.Line
 				if next > 0 {
 					endLine = next - 1
 				}

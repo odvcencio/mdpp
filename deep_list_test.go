@@ -1,89 +1,59 @@
 package mdpp
 
-import "testing"
+import (
+	"fmt"
+	"strings"
+	"testing"
+)
 
-// deepListParsers are the parsers that the deep-list test runs against.
-var deepListParsers = []struct {
-	name string
-	fn   func([]byte) (*Document, error)
-	// buildsPlain: the default profile guards its deep-list shortcut so a list
-	// with block syntax falls back to reporting the list, while the GFM profile
-	// relies on the grammar directly (which parses 6-level nested lists cleanly
-	// in gotreesitter v0.59.0+).
-	buildsPlain bool
-}{
-	{"default profile", Parse, true},
-	{"gfm profile", func(src []byte) (*Document, error) { return ParseWithOptions(src, ParseOptions{Profile: ProfileGFM}) }, false},
-}
-
-const deepListTail = "\n  - a\n    - a\n      - a\n        - a\n          - a\n"
-
-// The default profile's deep-list shortcut reads item text as inline text, so
-// an item that holds a block must not be built by that shortcut: it is reported
-// over its whole range. In the GFM profile, the grammar reads the nested list
-// directly and preserves the block structure (task item, heading, HTML block).
-func TestDeepListWithBlocksIsReportedNotMisread(t *testing.T) {
-	for _, parse := range deepListParsers {
-		firsts := []string{"- [x] a", "- [ ] a", "- # h", "- <!-- c -->"}
-		if parse.buildsPlain {
-			// The shortcut's own guard: every first item that could be a block.
-			firsts = append(firsts, "- > q", "- ```", "- ---", "- - a", "- 1. a", "- [a]: /u", "- | a |", "- :::", "- $$")
-		}
-		for _, first := range firsts {
-			src := first + deepListTail
-			doc, err := parse.fn([]byte(src))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !parse.buildsPlain {
-				if len(doc.Diagnostics()) != 0 {
-					t.Errorf("%s: %q: unexpected diagnostics %v:\n%s", parse.name, src, doc.Diagnostics(), fullNodeDump(doc.Root))
+func TestDeepListGrammarPreservesBlockItems(t *testing.T) {
+	for _, profile := range []ParseProfile{ProfileMarkdownPlus, ProfileGFM} {
+		for _, tc := range []struct {
+			first string
+			kind  NodeType
+		}{
+			{"- [x] checked", NodeTaskListItem},
+			{"- [ ] unchecked", NodeTaskListItem},
+			{"- # Nested heading", NodeHeading},
+			{"- <!-- nested comment -->", NodeHTMLBlock},
+			{"- plain", NodeParagraph},
+		} {
+			t.Run(fmt.Sprintf("%s/%s", profile, tc.first), func(t *testing.T) {
+				var input strings.Builder
+				input.WriteString(tc.first + "\r\n")
+				for level := 1; level < 12; level++ {
+					fmt.Fprintf(&input, "%s- level %d\r\n", strings.Repeat("  ", level), level+1)
 				}
-				switch first {
-				case "- [x] a", "- [ ] a":
-					if len(doc.Root.Find(NodeTaskListItem)) != 1 {
-						t.Errorf("%s: %q: expected 1 TaskListItem:\n%s", parse.name, src, fullNodeDump(doc.Root))
-					}
-				case "- # h":
-					if len(doc.Root.Find(NodeHeading)) != 1 {
-						t.Errorf("%s: %q: expected 1 Heading:\n%s", parse.name, src, fullNodeDump(doc.Root))
-					}
-				case "- <!-- c -->":
-					if len(doc.Root.Find(NodeHTMLBlock)) != 1 && len(doc.Root.Find(NodeHTMLInline)) != 1 {
-						t.Errorf("%s: %q: expected HTML comment node:\n%s", parse.name, src, fullNodeDump(doc.Root))
-					}
+				input.WriteString("\r\n# Following heading")
+				raw := []byte(input.String())
+				doc, err := ParseWithOptions(raw, ParseOptions{Profile: profile})
+				if err != nil {
+					t.Fatal(err)
 				}
-				continue
-			}
-			covered := false
-			for _, d := range doc.Diagnostics() {
-				if d.Range.StartByte == 0 && d.Range.EndByte >= len(src)-1 {
-					covered = true
+				if !doc.StructureCertified() {
+					t.Fatalf("diagnostics = %v", doc.Diagnostics())
 				}
-			}
-			if !covered {
-				t.Errorf("%s: %q: no diagnostic covers the list:\n%s", parse.name, src, fullNodeDump(doc.Root))
-			}
-			if len(doc.Root.Find(NodeListItem)) > 0 && len(doc.Diagnostics()) == 0 {
-				t.Errorf("%s: %q: list items without a diagnostic:\n%s", parse.name, src, fullNodeDump(doc.Root))
-			}
-		}
-	}
-}
-
-// A deep list of plain items is still built, without a diagnostic, including
-// items that only look like block syntax at a glance.
-func TestDeepListOfPlainItemsIsStillBuilt(t *testing.T) {
-	for _, parse := range deepListParsers {
-		for _, first := range []string{"- a", "- *a* b", "- **a**", "- +1 vote", "- 2024 a", "- 1.5 a", "- a <!-- c --> b", "- a # b", "- -a"} {
-			src := first + deepListTail
-			doc, err := parse.fn([]byte(src))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(doc.Diagnostics()) != 0 || len(doc.Root.Find(NodeListItem)) != 6 {
-				t.Errorf("%s: %q: %d items, diagnostics %v:\n%s", parse.name, src, len(doc.Root.Find(NodeListItem)), doc.Diagnostics(), fullNodeDump(doc.Root))
-			}
+				if len(doc.Root.Find(NodeList)) != 12 {
+					t.Fatalf("expected 12 nested lists:\n%s", fullNodeDump(doc.Root))
+				}
+				block := doc.Root.Find(tc.kind)
+				if len(block) == 0 {
+					t.Fatalf("missing first block %v:\n%s", tc.kind, fullNodeDump(doc.Root))
+				}
+				start, end, ok := doc.OriginalRange(raw, block[0].Range)
+				wantStart := 2
+				if tc.kind == NodeTaskListItem {
+					wantStart = 0
+				}
+				if !ok || start != wantStart || end < len(tc.first) {
+					t.Fatalf("unexpected first block range %d..%d, valid %v", start, end, ok)
+				}
+				outline := doc.Outline(raw)
+				last := outline[len(outline)-1]
+				if last.Text != "Following heading" || !last.Editable || string(raw[last.Section.Start:last.Section.End]) != "# Following heading" {
+					t.Fatalf("following heading = %+v", last)
+				}
+			})
 		}
 	}
 }

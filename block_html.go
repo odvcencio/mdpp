@@ -29,14 +29,12 @@ func parseCommonMarkHTMLBlocks(source []byte, ctx *parseCtx) *Document {
 	chunkStart := 0
 	chunkLine := 1
 	atBlockStart := true
-	inFence := false
+	var fenceMarker byte
+	var fenceLength int
 	for i := 0; i < len(lines); {
 		line := lines[i].text
-		if isMarkdownFenceLine(trimMarkdownSpace(line)) {
-			inFence = !inFence
-		}
 		kind := ""
-		if !inFence {
+		if !updateMarkdownFence(line, &fenceMarker, &fenceLength) {
 			kind = htmlBlockStart(line, atBlockStart, ctx.gfm())
 		}
 		if kind == "" {
@@ -132,10 +130,10 @@ func htmlBlockStart(line string, atBlockStart bool, gfm bool) string {
 		}
 		return ""
 	}
-	if strings.HasSuffix(trimmed, "/>") {
-		return "" // MDX style self-closing components stay inline.
+	if strings.HasSuffix(trimmed, "/>") && htmlBlockSelfClosingComponentRe.MatchString(trimmed) {
+		return "" // Markdown++ self-closing components stay inline.
 	}
-	if atBlockStart && (standaloneOpenHTMLTagRe.MatchString(trimmed) || standaloneCloseHTMLTagRe.MatchString(trimmed)) {
+	if atBlockStart && (standaloneAnyOpenHTMLTagRe.MatchString(trimmed) || standaloneCloseHTMLTagRe.MatchString(trimmed)) {
 		return "blank"
 	}
 	return ""

@@ -114,3 +114,10 @@ func TestHighlightGoClassifierRejectsSelectorReceiver(t *testing.T) {
 	assertContains(t, html, `<span class="hl-function">Println</span>`)
 	assertNotContains(t, html, `<span class="hl-function">fmt</span>`)
 }
+
+func TestHighlightMarkdownFenceUsesGrammarCaptures(t *testing.T) {
+	source := "```markdown\n# Markdown title\n\n[docs]: https://example.org\n```"
+	html := NewRenderer(WithHighlightCode(true)).RenderString(source)
+	assertContains(t, html, `<span class="hl-keyword">Markdown title</span>`)
+	assertContains(t, html, `<span class="hl-function">https://example.org</span>`)
+}

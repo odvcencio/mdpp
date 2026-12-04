@@ -24,12 +24,32 @@ type emphasisDelimiterPair struct {
 // to plain inline spans. Other inline constructs retain their existing parser
 // precedence. The fixed chunk limit bounds stack memory and nesting depth.
 func parseEmphasisDelimiterRunsAt(text string, source []byte, baseOffset int) ([]*Node, bool) {
-	if len(text) == 0 || len(text) > maxInlineParseChunk || !strings.ContainsAny(text, "*_") || strings.ContainsAny(text, "[]<>\\!~`") || strings.Contains(text, " \n") {
+	if len(text) == 0 || len(text) > maxInlineParseChunk || !strings.ContainsAny(text, "*_") || strings.ContainsAny(text, "[]<>\\!~") || strings.Contains(text, " \n") {
 		return nil, false
 	}
 
+	return assembleInlineDelimiterRuns(text, source, baseOffset, nil), true
+}
+
+func assembleInlineDelimiterRuns(text string, source []byte, baseOffset int, atoms map[int]inlineAtom) []*Node {
+	var codeSpans map[int]int
+	if atoms == nil && strings.ContainsRune(text, '`') {
+		codeSpans = indexBacktickClosers(text)
+	}
 	runs := make([]emphasisDelimiterRun, 0, len(text)/2)
 	for i := 0; i < len(text); {
+		if atom, ok := atoms[i]; ok {
+			i = atom.end
+			continue
+		}
+		if text[i] == '`' {
+			end := backtickRunEnd(text, i)
+			if close, ok := codeSpans[i]; ok {
+				end = close + end - i
+			}
+			i = end
+			continue
+		}
 		if text[i] != '*' && text[i] != '_' {
 			_, width := utf8.DecodeRuneInString(text[i:])
 			i += width
@@ -172,6 +192,31 @@ func parseEmphasisDelimiterRunsAt(text string, source []byte, baseOffset int) ([
 	build = func(start, end int) []*Node {
 		var nodes []*Node
 		for cursor := start; cursor < end; {
+			if atom, ok := atoms[cursor]; ok {
+				if cursor > start {
+					appendTextRange(&nodes, text[start:cursor], inlineSpanRange(source, baseOffset, start, cursor))
+				}
+				nodes = append(nodes, atom.node)
+				start, cursor = atom.end, atom.end
+				continue
+			}
+			if close, ok := codeSpans[cursor]; ok {
+				content := backtickRunEnd(text, cursor)
+				codeEnd := close + content - cursor
+				if cursor > start {
+					appendTextRange(&nodes, text[start:cursor], inlineSpanRange(source, baseOffset, start, cursor))
+				}
+				nodes = append(nodes, &Node{
+					Type: NodeCodeSpan, Literal: normalizeCodeSpan(text[content:close]),
+					Range: inlineSpanRange(source, baseOffset, cursor, codeEnd),
+				})
+				start, cursor = codeEnd, codeEnd
+				continue
+			}
+			if text[cursor] == '`' {
+				cursor = backtickRunEnd(text, cursor)
+				continue
+			}
 			pair := openingAt[cursor]
 			if pair == nil || pair.closeEnd > end {
 				cursor++
@@ -195,7 +240,7 @@ func parseEmphasisDelimiterRunsAt(text string, source []byte, baseOffset int) ([
 		}
 		return nodes
 	}
-	return build(0, len(text)), true
+	return build(0, len(text))
 }
 
 func isCommonMarkWhitespace(r rune) bool {

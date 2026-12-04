@@ -6,9 +6,11 @@ import (
 	"html"
 	"sort"
 	"strings"
+	"sync"
 
 	gotreesitter "github.com/odvcencio/gotreesitter"
 	"github.com/odvcencio/gotreesitter/grammars"
+	"github.com/odvcencio/gotreesitter/grammars/markdown"
 )
 
 // highlightCodeImpl parses source with the gotreesitter grammar for language,
@@ -26,6 +28,12 @@ func highlightCodeImpl(language, source string) (string, bool) {
 	key := hlCacheKey(language, source)
 	if cached, hit := highlightHTMLCache.get(key); hit {
 		return cached.html, cached.ok
+	}
+
+	if language == "markdown" || language == "md" {
+		out, ok := highlightMarkdownFence(source)
+		highlightHTMLCache.put(hlCacheEntry{key: key, html: out, ok: ok})
+		return out, ok
 	}
 
 	entry := grammars.DetectLanguageByName(language)
@@ -46,12 +54,14 @@ func highlightCodeImpl(language, source string) (string, bool) {
 
 	src := []byte(source)
 
-	tree, err := parsePooled(lang, entry, src)
-	if err != nil || tree == nil {
+	tree, err := parsePooled(lang, entry.TokenSourceFactory, src)
+	if tree != nil {
+		defer tree.Release()
+	}
+	if err != nil || tree == nil || tree.ParseStoppedEarly() {
 		highlightHTMLCache.put(hlCacheEntry{key: key})
 		return "", false
 	}
-	defer tree.Release()
 
 	bt := gotreesitter.Bind(tree)
 	root := bt.RootNode()
@@ -77,6 +87,48 @@ func highlightCodeImpl(language, source string) (string, bool) {
 	out := renderHighlightedHTML(source, spans)
 	highlightHTMLCache.put(hlCacheEntry{key: key, html: out, ok: true})
 	return out, true
+}
+
+var markdownFenceHighlighters = sync.Pool{New: func() any {
+	h, _ := gotreesitter.NewHighlighter(markdown.Language(), markdown.HighlightQuery(),
+		gotreesitter.WithHighlighterTimeoutMicros(glrInlineTimeoutMicros))
+	return h
+}}
+
+func highlightMarkdownFence(source string) (string, bool) {
+	h, _ := markdownFenceHighlighters.Get().(*gotreesitter.Highlighter)
+	if h == nil {
+		return "", false
+	}
+	defer markdownFenceHighlighters.Put(h)
+	captures, tree, err := h.HighlightIncrementalStrict([]byte(source), nil)
+	if tree != nil {
+		tree.Release()
+	}
+	if err != nil {
+		return "", false
+	}
+	spans := make([]hlSpan, 0, len(captures))
+	for _, capture := range captures {
+		var class string
+		switch capture.Capture {
+		case "text.title":
+			class = "hl-keyword"
+		case "text.literal", "string.escape":
+			class = "hl-string"
+		case "text.uri", "text.reference":
+			class = "hl-function"
+		case "punctuation.special", "punctuation.delimiter":
+			class = "hl-punctuation"
+		default:
+			continue
+		}
+		spans = append(spans, hlSpan{start: capture.StartByte, end: capture.EndByte, class: class})
+	}
+	if len(spans) == 0 {
+		return "", false
+	}
+	return renderHighlightedHTML(source, spans), true
 }
 
 // hlSpan marks a byte range in the source with a highlight class.

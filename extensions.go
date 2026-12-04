@@ -15,9 +15,9 @@ func postProcess(doc *Document, ctx *parseCtx) {
 		return
 	}
 	if ctx != nil {
-		doc.profile = ctx.profile
+		doc.parseOptions.Profile = ctx.profile
 	}
-	if doc.profile == ProfileGFM {
+	if doc.parseOptions.Profile == ProfileGFM {
 		postProcessGFM(doc)
 		return
 	}
@@ -111,7 +111,7 @@ func processReferenceLinks(doc *Document) {
 			// or remain as literal text. Only reference-style links we care about
 			// either have a `ref` attr or are collapsed/shortcut over plain text.
 			raw := n.Attrs["raw"]
-			if doc.profile != ProfileGFM && (strings.HasPrefix(raw, "[!") || strings.HasPrefix(raw, "[^")) {
+			if doc.Profile() != ProfileGFM && (strings.HasPrefix(raw, "[!") || strings.HasPrefix(raw, "[^")) {
 				return true
 			}
 			label := n.Attrs["ref"]
@@ -122,7 +122,7 @@ func processReferenceLinks(doc *Document) {
 					label = collectNodeText(n)
 				}
 			}
-			label = normalizeLinkLabel(label)
+			label = NormalizeLinkLabel(label)
 			if def, ok := doc.linkRefDefs[label]; ok {
 				n.Attrs["resolved-ref"] = label
 				if n.Type == NodeImage {
@@ -1391,8 +1391,17 @@ func postProcessGFM(doc *Document) {
 	flattenDocumentNodes(doc.Root)
 	mergeAdjacentTables(doc)
 	walkNodes(doc.Root, func(n *Node, parent *Node, index int) bool {
-		if n.Type == NodeBlockquote {
+		trimGFMLineIndent(n)
+		switch n.Type {
+		case NodeBlockquote:
 			stripQuoteContinuationMarkers(n)
+		case NodeTableCell:
+			walkNodes(n, func(child, _ *Node, _ int) bool {
+				if child.Type == NodeCodeSpan {
+					child.Literal = strings.ReplaceAll(child.Literal, "\\|", "|")
+				}
+				return true
+			})
 		}
 		return true
 	})

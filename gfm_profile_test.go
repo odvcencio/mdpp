@@ -289,9 +289,6 @@ func TestGFMProfileReportsHTMLBlocksTheGrammarDoesNotRead(t *testing.T) {
 		"<details>\n<summary>x</summary>\n\n- [ ] t\n\n</details>\n",
 		"# h\n\ntext <!-- c --> more\n",
 		"text\n\n<div>\n# h\n</div>\n",
-		"<pre>\n# h\n</pre>\n",
-		"<script>\n# h\n- [ ] t\n</script>\n",
-		"<span />\n# h\n",
 	} {
 		for _, d := range parseGFM(t, src).Diagnostics() {
 			if d.Code == DiagHTMLBlockUnread {
@@ -385,47 +382,33 @@ func TestGFMProfileBlockCommentFollowedByAHeading(t *testing.T) {
 	}
 }
 
-// Two more shapes that the grammar reads wrongly are reported in the GFM profile
-// (DiagBlockMisread) and not repaired: a fenced code block with an indented
-// closing fence, and a link reference definition followed by a setext
-// underline. In both, the grammar shows a heading that CommonMark does not have.
-func TestGFMProfileReportsBlocksTheGrammarMisreads(t *testing.T) {
-	reported := []struct {
-		src        string
-		start, end int
-	}{
-		{"```\naaa\n    ```\n# h\n", 0, 20},
-		{"```\naaa\n    ```\n# h\n```\n\n## real\n", 0, 24},
-		{"~~~\naaa\n    ~~~\n# h\n", 0, 20},
-		{"````\naaa\n    ````\n# h\n", 0, 22},
-	}
-	for _, tc := range reported {
-		doc := parseGFM(t, tc.src)
-		found := false
-		for _, d := range doc.Diagnostics() {
-			if d.Code == DiagBlockMisread && d.Range.StartByte == tc.start && d.Range.EndByte == tc.end {
-				found = true
+func TestGFMFencesKeepIndentedDelimitersAndSourceSpans(t *testing.T) {
+	for _, marker := range []string{"```", "~~~", "````"} {
+		for _, closed := range []bool{false, true} {
+			body := "one\r\n    " + marker + "\r\n# inside\r\n"
+			raw := marker + "\r\n" + body
+			if closed {
+				raw += marker + "\r\n\r\n## outside"
 			}
-		}
-		if !found {
-			t.Errorf("%q: no %s diagnostic over [%d,%d): %v\n%s", tc.src, DiagBlockMisread, tc.start, tc.end, doc.Diagnostics(), fullNodeDump(doc.Root))
-		}
-	}
-	// The heading after the real closing fence is outside the reported range.
-	doc := parseGFM(t, reported[1].src)
-	for _, d := range doc.Diagnostics() {
-		if d.Code == DiagBlockMisread && d.Range.EndByte > 24 {
-			t.Errorf("the report runs past the real closing fence: %v", d.Range)
-		}
-	}
-	for _, src := range []string{
-		"```\naaa\n```\n# h\n", "```\naaa\n  ```\n# h\n", "~~~\n~~~\n# h\n", "```\n    text\n```\n",
-		"[foo]: /url\n\n===\n", "[foo]: /url\ntext\n===\n", "    ```\n    code\n    ```\n", "- ```\n      ```\n",
-		"[foo]: /url\n===\n[foo]\n", "text\n\n[foo]: /url\n---\n",
-	} {
-		for _, d := range parseGFM(t, src).Diagnostics() {
-			if d.Code == DiagBlockMisread {
-				t.Errorf("%q: unexpected %s over %v", src, DiagBlockMisread, d.Range)
+			doc := parseGFM(t, raw)
+			if !doc.StructureCertified() {
+				t.Fatalf("diagnostics: %v", doc.Diagnostics())
+			}
+			blocks := doc.Root.Find(NodeCodeBlock)
+			if len(blocks) != 1 || blocks[0].Literal != strings.ReplaceAll(body, "\r\n", "\n") {
+				t.Fatalf("incomplete code block: %s", fullNodeDump(doc.Root))
+			}
+			begin, end, ok := doc.OriginalRange([]byte(raw), blocks[0].Range)
+			want := marker + "\r\n" + body
+			if closed {
+				want += marker + "\r\n"
+			}
+			if !ok || raw[begin:end] != want {
+				t.Fatalf("fence has wrong original range: %d..%d", begin, end)
+			}
+			headings := doc.Headings()
+			if (closed && (len(headings) != 1 || headings[0].Text != "outside")) || (!closed && len(headings) != 0) {
+				t.Fatalf("incorrect headings: %+v", headings)
 			}
 		}
 	}

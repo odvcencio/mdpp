@@ -154,3 +154,35 @@ func TestSlidePerSlideFrontmatter(t *testing.T) {
 		t.Errorf("per-slide frontmatter drifted\n--- want\n%s\n--- got\n%s", want, got)
 	}
 }
+
+func TestSlidesKeepOrdinaryRulesAndYAMLExamples(t *testing.T) {
+	original := []byte(strings.ReplaceAll("before\n\n***\n\n- - -\n\n> ---\n\n```\n---\n```\n\n--- \n\n```yml\n- illustrative\n```\n\nfinal\n", "\n", "\r\n"))
+	doc := MustParse(original)
+	slides := doc.Slides()
+	if len(slides) != 2 {
+		t.Fatalf("slides = %d\n%s", len(slides), DumpTreeForSnapshot(doc.Root))
+	}
+	start, end, ok := doc.OriginalRange(original, slides[1].Range)
+	want := "\r\n```yml\r\n- illustrative\r\n```\r\n\r\nfinal\r\n"
+	if !ok || string(original[start:end]) != want {
+		t.Fatalf("second slide range = [%d,%d), want %q", start, end, want)
+	}
+	if slides[1].Attr("frontmatter") != "" || slides[1].Children[0].Type != NodeCodeBlock {
+		t.Fatalf("leading YAML example was lifted as metadata: %+v", slides[1])
+	}
+}
+
+func TestStorySharesSlideBoundariesAndMetadata(t *testing.T) {
+	source := "```yaml\nid: first\n```\n\n# Title\n\n***\n\n```yaml\nid: example\n```\n\n---\n\n```YAML\nid: final\n```\n"
+	doc := MustParse([]byte(source))
+	for _, split := range []bool{false, true} {
+		if split {
+			SplitSlides(doc)
+		}
+		index := IndexStory(doc)
+		if len(index.Symbols) != 2 || index.Symbols[0].Name != "first" || index.Symbols[0].Scope != "slide:0" ||
+			index.Symbols[1].Name != "final" || index.Symbols[1].Scope != "slide:1" {
+			t.Fatalf("IndexStory (split = %v): %+v", split, index.Symbols)
+		}
+	}
+}

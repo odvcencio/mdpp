@@ -69,7 +69,7 @@ func TestDiagnosticsSurviveEveryReturnPath(t *testing.T) {
 		{"fast block path, link", "***\n[a](<b\n", 4, 10},
 		{"fast path attempt that is given up", "***\n*x* [a](<b\n\n- [x]\ta\n", 4, 14},
 		{"after an HTML block", "<!-- -->\n [a](<b\n", 9, 16},
-		{"segmented document", segmented, strings.Index(segmented, "*x* [a]"), strings.Index(segmented, "*x* [a]") + len("*x* [a](<b")},
+		{"segmented document", segmented, strings.Index(segmented, "*x* [a](<b"), strings.Index(segmented, "*x* [a](<b") + len("*x* [a](<b")},
 		{"chunk before a container", "*x* [a](<b\n\n:::note\nbody\n:::\n", 0, 10},
 		{"chunk after a container", ":::note\nbody\n:::\n\n*x* [a](<b\n", 18, 28},
 		{"container body", ":::note\n*x* [a](<b\n:::\n", 8, 18},
@@ -200,7 +200,7 @@ func TestJoinedParagraphKeepsOnlyTheDiagnosticsOfTheJoinedReading(t *testing.T) 
 	}{
 		{"alone", link + " [a](<b\n", 0},
 		{"after a break (fast path)", "***\n" + link + " [a](<b\n", 4},
-		{"two blocks", link + " [a](<b\n\n*x* <a http://a\n", 0},
+		{"two blocks", link + " [a](<b\n\n*x* [a](<b\n", 0},
 	}
 	for _, tc := range cases {
 		check := func(label string, doc *Document) {

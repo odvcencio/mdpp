@@ -16,20 +16,26 @@ type RenderFragment struct {
 
 // Renderer converts Markdown source into HTML.
 type Renderer struct {
-	highlightCode   bool
-	headingIDs      bool
-	unsafeHTML      bool
-	sanitize        bool
-	urlPolicy       func(URLKind, string) (string, bool)
-	hardWraps       bool
-	wrapEmoji       bool
-	imageResolver   func(string) string
-	imageTitleAttr  bool
-	math            MathOption
-	containerHTML   func(c *Node, body string) string
-	sourcePositions bool
-	nodeRenderers   map[NodeType]NodeRenderer
-	sirenaRenderer  SirenaRenderer
+	highlightCode       bool
+	headingIDs          bool
+	uniqueHeadingIDs    bool
+	gfm                 bool
+	disableGFMTagFilter bool
+	flattenNestedStrong bool
+	outlineIDs          map[*Node]string
+	outlineTOC          *Node
+	unsafeHTML          bool
+	sanitize            bool
+	urlPolicy           func(URLKind, string) (string, bool)
+	hardWraps           bool
+	wrapEmoji           bool
+	imageResolver       func(string) string
+	imageTitleAttr      bool
+	math                MathOption
+	containerHTML       func(c *Node, body string) string
+	sourcePositions     bool
+	nodeRenderers       map[NodeType]NodeRenderer
+	sirenaRenderer      SirenaRenderer
 }
 
 // Option configures a Renderer.
@@ -52,6 +58,35 @@ func WithHighlightCode(enabled bool) Option {
 // WithHeadingIDs enables or disables automatic id attributes on headings.
 func WithHeadingIDs(enabled bool) Option {
 	return func(r *Renderer) { r.headingIDs = enabled }
+}
+
+// WithUniqueHeadingIDs enables collision-safe anchors and matching generated
+// table of contents links for document renders.
+func WithUniqueHeadingIDs(enabled bool) Option {
+	return func(r *Renderer) { r.uniqueHeadingIDs = enabled }
+}
+
+func (r *Renderer) forDocument(doc *Document) *Renderer {
+	gfm := doc.Profile() == ProfileGFM
+	if !r.uniqueHeadingIDs && r.gfm == gfm {
+		return r
+	}
+	local := *r
+	local.gfm = gfm
+	if !r.uniqueHeadingIDs {
+		return &local
+	}
+	local.outlineIDs = make(map[*Node]string)
+	outline := uniqueOutlineHeadings(doc.Root)
+	headings := make([]Heading, 0, len(outline))
+	for _, h := range outline {
+		local.outlineIDs[h.node] = h.ID
+		headings = append(headings, h.Heading)
+	}
+	if len(headings) > 0 && len(doc.Root.Find(NodeTableOfContents)) > 0 {
+		local.outlineTOC = buildTOCNode(headings)
+	}
+	return &local
 }
 
 // WithUnsafeHTML enables or disables raw HTML passthrough.
@@ -127,6 +162,7 @@ func (r *Renderer) Render(doc *Document) string {
 	if doc == nil || doc.Root == nil {
 		return ""
 	}
+	r = r.forDocument(doc)
 	var b strings.Builder
 	if len(doc.Source) > 0 {
 		b.Grow(len(doc.Source) + len(doc.Source)/4)
@@ -155,6 +191,7 @@ func (r *Renderer) RenderWithFragments(doc *Document) (string, []RenderFragment)
 	if doc == nil || doc.Root == nil {
 		return "", nil
 	}
+	r = r.forDocument(doc)
 	if doc.Root.Type != NodeDocument {
 		var b strings.Builder
 		renderNodeInto(r, &b, doc.Root)

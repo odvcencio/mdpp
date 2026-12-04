@@ -72,3 +72,22 @@ func TestEmphasisNewlinesFollowHardWraps(t *testing.T) {
 		t.Fatalf("hard-wrap render = %q, want a <br> inside the emphasis", hard)
 	}
 }
+
+func TestCodeSpanDelimitersTakePrecedenceOverEmphasis(t *testing.T) {
+	for _, tc := range []struct{ input, want string }{
+		{"*foo`*`\n", "<p>*foo<code>*</code></p>\n"},
+		{"*a `*`*\n", "<p><em>a <code>*</code></em></p>\n"},
+		{"**outer ``a `b` * c``**\n", "<p><strong>outer <code>a `b` * c</code></strong></p>\n"},
+	} {
+		for _, profile := range []ParseProfile{ProfileMarkdownPlus, ProfileGFM} {
+			doc, err := ParseWithOptions([]byte(tc.input), ParseOptions{Profile: profile})
+			if err != nil {
+				t.Fatal(err)
+			}
+			html, _ := Render(doc, RenderOptions{})
+			if string(html) != tc.want || !doc.StructureCertified() {
+				t.Errorf("%s %q = %s (%v), want %q", profile, tc.input, html, doc.Diagnostics(), tc.want)
+			}
+		}
+	}
+}

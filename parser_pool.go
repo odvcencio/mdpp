@@ -6,7 +6,6 @@ import (
 	"time"
 
 	gotreesitter "github.com/odvcencio/gotreesitter"
-	"github.com/odvcencio/gotreesitter/grammars"
 )
 
 // glrInlineTimeoutMicros bounds unbudgeted inline-parser calls. Normal document
@@ -81,21 +80,21 @@ func budgetedParserPoolFor(lang *gotreesitter.Language, timeout time.Duration) *
 	return actual.(*gotreesitter.ParserPool)
 }
 
-func parsePooled(lang *gotreesitter.Language, entry *grammars.LangEntry, source []byte) (*gotreesitter.Tree, error) {
+func parsePooled(lang *gotreesitter.Language, factory func([]byte, *gotreesitter.Language) gotreesitter.TokenSource, source []byte) (*gotreesitter.Tree, error) {
 	pool := parserPoolFor(lang)
 	if pool == nil {
 		return nil, gotreesitter.ErrNoLanguage
 	}
-	if entry != nil && entry.TokenSourceFactory != nil {
-		ts := entry.TokenSourceFactory(source, lang)
+	if factory != nil {
+		ts := factory(source, lang)
 		return pool.ParseWithTokenSource(source, ts)
 	}
 	return pool.Parse(source)
 }
 
-func parsePooledWithBudget(lang *gotreesitter.Language, entry *grammars.LangEntry, source []byte, budget *parseBudget, timeoutCap time.Duration) (*gotreesitter.Tree, error) {
+func parsePooledWithBudget(lang *gotreesitter.Language, factory func([]byte, *gotreesitter.Language) gotreesitter.TokenSource, source []byte, budget *parseBudget, timeoutCap time.Duration) (*gotreesitter.Tree, error) {
 	if budget == nil {
-		return parsePooled(lang, entry, source)
+		return parsePooled(lang, factory, source)
 	}
 	if lang == nil {
 		return nil, gotreesitter.ErrNoLanguage
@@ -117,18 +116,18 @@ func parsePooledWithBudget(lang *gotreesitter.Language, entry *grammars.LangEntr
 			if pool == nil {
 				return nil, gotreesitter.ErrNoLanguage
 			}
-			if entry != nil && entry.TokenSourceFactory != nil {
-				ts := entry.TokenSourceFactory(source, lang)
+			if factory != nil {
+				ts := factory(source, lang)
 				return pool.ParseWithTokenSource(source, ts)
 			}
 			return pool.Parse(source)
 		}
 	}
 	parser := gotreesitter.NewParser(lang)
-	return parseWithBudgetParser(parser, entry, source, budget, timeoutCap)
+	return parseWithBudgetParser(parser, factory, source, budget, timeoutCap)
 }
 
-func parseWithBudgetParser(parser *gotreesitter.Parser, entry *grammars.LangEntry, source []byte, budget *parseBudget, timeoutCap time.Duration) (*gotreesitter.Tree, error) {
+func parseWithBudgetParser(parser *gotreesitter.Parser, factory func([]byte, *gotreesitter.Language) gotreesitter.TokenSource, source []byte, budget *parseBudget, timeoutCap time.Duration) (*gotreesitter.Tree, error) {
 	if budget == nil {
 		return nil, gotreesitter.ErrNoLanguage
 	}
@@ -140,16 +139,16 @@ func parseWithBudgetParser(parser *gotreesitter.Parser, entry *grammars.LangEntr
 	}
 	stopBudgetWatch := configureParserBudget(parser, budget, timeoutCap)
 	defer stopBudgetWatch()
-	if entry != nil && entry.TokenSourceFactory != nil {
-		ts := entry.TokenSourceFactory(source, parser.Language())
+	if factory != nil {
+		ts := factory(source, parser.Language())
 		return parser.ParseWithTokenSource(source, ts)
 	}
 	return parser.Parse(source)
 }
 
-func parseIncrementalFromTreeWithBudget(lang *gotreesitter.Language, entry *grammars.LangEntry, source []byte, oldTree *gotreesitter.Tree, budget *parseBudget) (*gotreesitter.Tree, error) {
+func parseIncrementalFromTreeWithBudget(lang *gotreesitter.Language, factory func([]byte, *gotreesitter.Language) gotreesitter.TokenSource, source []byte, oldTree *gotreesitter.Tree, budget *parseBudget) (*gotreesitter.Tree, error) {
 	if budget == nil {
-		return parseIncrementalFromTree(lang, entry, source, oldTree)
+		return parseIncrementalFromTree(lang, factory, source, oldTree)
 	}
 	if !budget.reserveParserWork(len(source)) {
 		return nil, nil
@@ -160,8 +159,8 @@ func parseIncrementalFromTreeWithBudget(lang *gotreesitter.Language, entry *gram
 	parser := gotreesitter.NewParser(lang)
 	stopBudgetWatch := configureParserBudget(parser, budget, 0)
 	defer stopBudgetWatch()
-	if entry != nil && entry.TokenSourceFactory != nil {
-		ts := entry.TokenSourceFactory(source, lang)
+	if factory != nil {
+		ts := factory(source, lang)
 		return parser.ParseIncrementalWithTokenSource(source, oldTree, ts)
 	}
 	return parser.ParseIncremental(source, oldTree)
@@ -216,56 +215,30 @@ func parsePooledInline(source []byte, contexts ...*parseCtx) (*gotreesitter.Tree
 		ctx = contexts[0]
 	}
 	if ctx != nil && ctx.budget != nil {
-		tree, err := parsePooledWithBudget(inlineLang(), mdInlineEntry, source, ctx.budget, 0)
-		if err != nil || tree == nil {
-			ctx.budget.check()
-			return nil, false, err
-		}
+		tree, err := parsePooledWithBudget(inlineLang(), nil, source, ctx.budget, 0)
 		ctx.budget.noteTreeStop(tree)
-		if tree.ParseStopReason() == gotreesitter.ParseStopTimeout {
-			return tree, true, nil
-		}
-		if ctx.budget.hit != "" {
-			return tree, true, nil
-		}
-		return tree, false, nil
+		ctx.budget.check()
+		return tree, ctx.budget.hit != "", err
 	}
 	pool := inlineParserPool()
 	if pool == nil {
 		return nil, false, gotreesitter.ErrNoLanguage
 	}
-	entry := mdInlineEntry
-	var tree *gotreesitter.Tree
-	var err error
-	if entry != nil && entry.TokenSourceFactory != nil {
-		ts := entry.TokenSourceFactory(source, inlineLang())
-		tree, err = pool.ParseWithTokenSource(source, ts)
-	} else {
-		tree, err = pool.Parse(source)
-	}
-	if err != nil {
-		return nil, false, err
-	}
-	if tree != nil {
-		switch tree.ParseStopReason() {
-		case gotreesitter.ParseStopTimeout, gotreesitter.ParseStopIterationLimit:
-			return tree, true, nil
-		}
-	}
-	return tree, false, nil
+	tree, err := pool.Parse(source)
+	return tree, tree != nil && tree.ParseStoppedEarly(), err
 }
 
 // parseIncrementalFromTree re-parses source using oldTree as a starting point.
 // oldTree must already have Edit() applied for each edit.
-func parseIncrementalFromTree(lang *gotreesitter.Language, entry *grammars.LangEntry, source []byte, oldTree *gotreesitter.Tree) (*gotreesitter.Tree, error) {
+func parseIncrementalFromTree(lang *gotreesitter.Language, factory func([]byte, *gotreesitter.Language) gotreesitter.TokenSource, source []byte, oldTree *gotreesitter.Tree) (*gotreesitter.Tree, error) {
 	if lang == nil {
 		return nil, gotreesitter.ErrNoLanguage
 	}
 	// Use a fresh parser — ParserPool parsers get reset on release, which
 	// would otherwise interfere with incremental state tracking.
 	parser := gotreesitter.NewParser(lang)
-	if entry != nil && entry.TokenSourceFactory != nil {
-		ts := entry.TokenSourceFactory(source, lang)
+	if factory != nil {
+		ts := factory(source, lang)
 		return parser.ParseIncrementalWithTokenSource(source, oldTree, ts)
 	}
 	return parser.ParseIncremental(source, oldTree)

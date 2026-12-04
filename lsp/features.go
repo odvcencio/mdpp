@@ -21,7 +21,7 @@ func documentDiagnostics(uri DocumentURI, doc *mdpp.Document, index *LineIndex) 
 	}
 	for _, d := range doc.Diagnostics() {
 		out = append(out, Diagnostic{
-			Range:    index.RangeToLSP(d.Range),
+			Range:    index.parsedRangeToLSP(d.Range),
 			Severity: parserSeverity(d.Severity),
 			Code:     d.Code,
 			Source:   "mdpp",
@@ -30,7 +30,7 @@ func documentDiagnostics(uri DocumentURI, doc *mdpp.Document, index *LineIndex) 
 	}
 	for _, d := range lint.Lint(doc) {
 		diag := Diagnostic{
-			Range:    index.RangeToLSP(d.Range),
+			Range:    index.parsedRangeToLSP(d.Range),
 			Severity: lintSeverity(d.Severity),
 			Code:     d.Code,
 			Source:   "mdpp",
@@ -38,7 +38,7 @@ func documentDiagnostics(uri DocumentURI, doc *mdpp.Document, index *LineIndex) 
 		}
 		for _, related := range d.Related {
 			diag.RelatedInformation = append(diag.RelatedInformation, DiagnosticRelatedInformation{
-				Location: Location{URI: uri, Range: index.RangeToLSP(related.Range)},
+				Location: Location{URI: uri, Range: index.parsedRangeToLSP(related.Range)},
 				Message:  related.Message,
 			})
 		}
@@ -84,13 +84,13 @@ func (s *Server) hover(params HoverParams) (*Hover, error) {
 	if !ok {
 		return nil, errors.New("hover position is outside the document")
 	}
-	path := nodePathAt(doc.Root, offset, len(index.source))
+	path := nodePathAt(doc.Root, index.parsedOffset(offset), len(doc.Source))
 	for i := len(path) - 1; i >= 0; i-- {
 		body, ok := hoverBody(doc, path[i])
 		if !ok {
 			continue
 		}
-		r := index.RangeToLSP(path[i].Range)
+		r := index.parsedRangeToLSP(path[i].Range)
 		return &Hover{
 			Contents: MarkupContent{Kind: "markdown", Value: body},
 			Range:    &r,
@@ -189,17 +189,18 @@ func (s *Server) completion(params CompletionParams) (*CompletionList, error) {
 		return nil, errors.New("completion position is outside the document")
 	}
 	trimmedPrefix := strings.TrimLeft(prefix, " \t")
-	if offsetInFrontmatter(source, offset) {
+	gfm := doc.Profile() == mdpp.ProfileGFM
+	if !gfm && offsetInFrontmatter(source, offset) {
 		if items := frontmatterCompletionItems(doc, trimmedPrefix); len(items) > 0 {
 			return &CompletionList{Items: items}, nil
 		}
 	}
 	switch {
-	case strings.Contains(trimmedPrefix, "[[embed:"):
+	case !gfm && strings.Contains(trimmedPrefix, "[[embed:"):
 		return &CompletionList{Items: nil}, nil
-	case strings.HasPrefix(trimmedPrefix, ":::"):
+	case !gfm && strings.HasPrefix(trimmedPrefix, ":::"):
 		return &CompletionList{Items: containerCompletions()}, nil
-	case strings.Contains(prefix, "[!"):
+	case !gfm && strings.Contains(prefix, "[!"):
 		return &CompletionList{Items: admonitionCompletions()}, nil
 	default:
 		if items := completionItems(doc, source, trimmedPrefix); len(items) > 0 {
@@ -230,7 +231,7 @@ func (s *Server) codeActions(params CodeActionParams) ([]CodeAction, error) {
 			if d.Fix == nil {
 				continue
 			}
-			diagRange := index.RangeToLSP(d.Range)
+			diagRange := index.parsedRangeToLSP(d.Range)
 			if !rangesOverlap(params.Range, diagRange) {
 				continue
 			}
@@ -281,7 +282,7 @@ func (s *Server) codeActions(params CodeActionParams) ([]CodeAction, error) {
 }
 
 func quickfixCodeActionForDiagnostic(uri DocumentURI, source []byte, index *LineIndex, d lint.Diagnostic, want Range) (CodeAction, bool) {
-	diagRange := index.RangeToLSP(d.Range)
+	diagRange := index.parsedRangeToLSP(d.Range)
 	if !rangesOverlap(want, diagRange) {
 		return CodeAction{}, false
 	}
@@ -304,7 +305,7 @@ func codeActionsForConversions(uri DocumentURI, doc *mdpp.Document, source []byt
 	}
 	var actions []CodeAction
 	doc.Root.Walk(func(n *mdpp.Node) bool {
-		if n == nil || !rangesOverlap(want, index.RangeToLSP(n.Range)) {
+		if n == nil || !rangesOverlap(want, index.parsedRangeToLSP(n.Range)) {
 			return true
 		}
 		switch n.Type {
@@ -321,7 +322,7 @@ func codeActionsForConversions(uri DocumentURI, doc *mdpp.Document, source []byt
 }
 
 func convertReferenceLinkCodeAction(uri DocumentURI, index *LineIndex, source []byte, n *mdpp.Node) (CodeAction, bool) {
-	label := referenceLabelForNode(source, n)
+	label := referenceLabelForNode(source, index, n)
 	if label == "" {
 		return CodeAction{}, false
 	}
@@ -329,7 +330,7 @@ func convertReferenceLinkCodeAction(uri DocumentURI, index *LineIndex, source []
 	if !ok {
 		return CodeAction{}, false
 	}
-	rawStart, rawEnd, ok := rangeBounds(source, n.Range)
+	rawStart, rawEnd, ok := rangeBounds(source, index.originalRange(n.Range))
 	if !ok {
 		return CodeAction{}, false
 	}
@@ -351,7 +352,7 @@ func convertReferenceLinkCodeAction(uri DocumentURI, index *LineIndex, source []
 		Kind:  "quickfix",
 		Edit: &WorkspaceEdit{Changes: map[DocumentURI][]TextEdit{
 			uri: {{
-				Range:   index.RangeToLSP(n.Range),
+				Range:   index.parsedRangeToLSP(n.Range),
 				NewText: string(replacement),
 			}},
 		}},
@@ -480,8 +481,8 @@ func (s *Server) formatting(params DocumentFormattingParams) ([]TextEdit, error)
 	if !ok {
 		return nil, nil
 	}
-	_, source, index, _ := open.SnapshotReady()
-	formatted, err := mdppfmt.Format(source)
+	doc, source, index, _ := open.SnapshotReady()
+	formatted, err := mdppfmt.FormatWithOptions(source, doc.ParseOptions())
 	if err != nil {
 		return nil, err
 	}

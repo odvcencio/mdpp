@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/odvcencio/gotreesitter"
 )
 
 func TestParseWorkBudgetReturnsSourceAsText(t *testing.T) {
@@ -70,31 +72,30 @@ func TestDefaultParseDeadlineUsesLongBackstop(t *testing.T) {
 }
 
 func TestShortParseOptionsDeadlineIsNotRoundedUp(t *testing.T) {
-	const targetBytes = 16_000
-	unit := `a*b_[c](d){e}"f"-->`
-	longLine := strings.Repeat(unit, targetBytes/len(unit)+1)[:targetBytes]
-	source := []byte("# Synthetic input\n\n" + longLine + "\n")
-	started := time.Now()
-	doc, err := ParseWithOptions(source, ParseOptions{Deadline: 50 * time.Millisecond})
-	elapsed := time.Since(started)
-	if err != nil {
-		t.Fatal(err)
+	const requested = 250 * time.Millisecond
+	source := []byte("# Heading\n\nA short paragraph.\n")
+	parser := gotreesitter.NewParser(blockLang())
+	budget := newParseBudget(context.Background(), len(source), ParseOptions{Deadline: requested})
+	if !budget.exactDeadline {
+		t.Fatal("short deadline should bypass timeout buckets")
 	}
-	if elapsed > 2*time.Second {
-		t.Fatalf("short-deadline parse took %s, want under 2s", elapsed)
+	cleanup := configureParserBudget(parser, budget, 0)
+	defer cleanup()
+	if timeout := parser.TimeoutMicros(); timeout > uint64(requested/time.Microsecond) ||
+		(timeout == 0 && budget.hit == "") {
+		t.Fatalf("requested %s, configured %dμs (budget %q)", requested, timeout, budget.hit)
 	}
-	if doc == nil || doc.Root == nil {
-		t.Fatal("short-deadline parse returned no document")
+
+	doc, err := ParseWithOptions(source, ParseOptions{Deadline: time.Nanosecond})
+	if err != nil || doc == nil || doc.Root == nil {
+		t.Fatalf("expired parse returned no document: %v", err)
 	}
-	diagnostics := doc.Diagnostics()
-	if len(diagnostics) != 1 || diagnostics[0].Code != "MDPP-PARSE-005" {
-		t.Fatalf("short-deadline diagnostics = %#v, want one MDPP-PARSE-005 warning", diagnostics)
-	}
-	if !strings.Contains(diagnostics[0].Message, "wall-clock deadline") {
-		t.Fatalf("short-deadline diagnostic = %q, want wall-clock deadline", diagnostics[0].Message)
+	if diagnostics := doc.Diagnostics(); len(diagnostics) != 1 || diagnostics[0].Code != DiagBudgetExceeded ||
+		!strings.Contains(diagnostics[0].Message, "wall-clock deadline") {
+		t.Fatalf("expired parse diagnostics = %#v", diagnostics)
 	}
 	if got := collectText(doc.Root); got != string(source) {
-		t.Fatalf("fallback text length = %d, want original source length %d", len(got), len(source))
+		t.Fatalf("fallback text = %q, want %q", got, source)
 	}
 }
 
@@ -228,7 +229,7 @@ func TestFastListParserAdvancesPastLargeOrderedMarkers(t *testing.T) {
 }
 
 func TestParse10000ShortParagraphsTerminates(t *testing.T) {
-	source := makeShortParagraphDocument(10_000)
+	source := append(makeShortParagraphDocument(10_000), "[ref]: /definition\n"...)
 	start := time.Now()
 	// Race instrumentation and package parallelism add substantial parser
 	// overhead. Keep this completion check separate from the measured speed

@@ -28,11 +28,8 @@ const DiagHTMLBlockUnread = "MDPP-PARSE-008"
 // the structural reading of the source. Two shapes are found, by a line scan
 // that builds no nodes:
 //
-//   - a fenced code block with a line indented four or more spaces that holds
-//     only the fence characters. CommonMark 4.5 does not close the block there;
-//     the grammar does, and reads the lines after it as blocks (a "# h" line
-//     becomes a heading). The range runs from the opening fence to the real
-//     closing fence, or to the end of the source.
+//   - a fenced code block that still closes at an indented delimiter after
+//     fence protection. The range covers the fence to its real end.
 //   - a link reference definition on one line directly followed by a setext
 //     underline ("===" or "---"), where the grammar reads one heading over both
 //     lines. CommonMark takes the definition out first, so the underline is a
@@ -58,9 +55,8 @@ func gfmHTMLBlocks(lines []sourceLine) []gfmHTMLBlock {
 	atBlockStart := true
 	for i := 0; i < len(lines); {
 		line := lines[i].text
-		updateHazardFence(line, &fenceMarker, &fenceLength)
 		kind := ""
-		if fenceMarker == 0 {
+		if !updateMarkdownFence(line, &fenceMarker, &fenceLength) {
 			kind = htmlBlockStart(line, atBlockStart, true)
 		}
 		if kind == "" {
@@ -143,7 +139,17 @@ func gfmBlockMisreads(source []byte, root *Node) []Diagnostic {
 	report := func(start, end int, message string) {
 		out = append(out, Diagnostic{Code: DiagBlockMisread, Severity: SeverityWarning, Message: message, Range: sourceRange(source, start, end)})
 	}
-	// Fences.
+	// Report a fence only when the resulting code node misses source that
+	// belongs to it. Length-aware protection can repair the scanner's read.
+	codeEnds := make(map[int]int)
+	for _, node := range root.Find(NodeCodeBlock) {
+		codeEnds[node.Range.StartByte] = node.Range.EndByte
+	}
+	reportFence := func(start, end int) {
+		if codeEnds[start] < end {
+			report(start, end, "fenced code block ends at an indented delimiter; the tree after it is not trusted")
+		}
+	}
 	var fenceChar byte
 	fenceLen, fenceStart, indentedClose := 0, 0, false
 	for _, line := range lines {
@@ -162,7 +168,7 @@ func gfmBlockMisreads(source []byte, root *Node) []Diagnostic {
 		}
 		if indent <= 3 {
 			if indentedClose {
-				report(fenceStart, line.next, "fenced code block holds an indented closing fence that the grammar reads as the end; the tree after it is not trusted")
+				reportFence(fenceStart, line.next)
 			}
 			fenceLen = 0
 		} else {
@@ -170,7 +176,7 @@ func gfmBlockMisreads(source []byte, root *Node) []Diagnostic {
 		}
 	}
 	if fenceLen != 0 && indentedClose {
-		report(fenceStart, len(source), "fenced code block holds an indented closing fence that the grammar reads as the end; the tree after it is not trusted")
+		reportFence(fenceStart, len(source))
 	}
 	// A link reference definition directly followed by a setext underline.
 	var headings [][2]int
@@ -186,8 +192,7 @@ func gfmBlockMisreads(source []byte, root *Node) []Diagnostic {
 	var fenceLength int
 	for i := 0; i+1 < len(lines); i++ {
 		indent, rest := leadingColumns(lines[i].text)
-		updateHazardFence(lines[i].text, &fenceMarker, &fenceLength)
-		if fenceMarker != 0 || indent > 3 || !linkReferenceDefinitionLine(rest) || !isSetextUnderlineLine([]byte(lines[i+1].text)) {
+		if updateMarkdownFence(lines[i].text, &fenceMarker, &fenceLength) || indent > 3 || !linkReferenceDefinitionLine(rest) || !isSetextUnderlineLine([]byte(lines[i+1].text)) {
 			continue
 		}
 		for _, h := range headings {
@@ -200,28 +205,29 @@ func gfmBlockMisreads(source []byte, root *Node) []Diagnostic {
 	return out
 }
 
-// updateHazardFence tracks actual top-level fenced-code delimiters while
-// scanning for GFM hazards. Interior runs cannot close a different or longer
-// opener, and a closer permits only spaces or tabs after its run.
-func updateHazardFence(line string, marker *byte, length *int) {
+// updateMarkdownFence advances a top-level code fence and reports whether
+// the line belongs to it, including the opening and closing delimiters.
+func updateMarkdownFence(line string, marker *byte, length *int) bool {
+	inFence := *marker != 0
 	indent, rest := leadingColumns(line)
 	if indent > 3 {
-		return
+		return inFence
 	}
 	c, n := fenceRun(rest)
 	if n < 3 {
-		return
+		return inFence
 	}
-	if *marker == 0 {
+	if !inFence {
 		if c == '`' && strings.ContainsRune(rest[n:], '`') {
-			return
+			return false
 		}
 		*marker, *length = c, n
-		return
+		return true
 	}
 	if c == *marker && n >= *length && strings.TrimLeft(rest[n:], " \t") == "" {
 		*marker, *length = 0, 0
 	}
+	return true
 }
 
 // leadingColumns returns the columns of indentation of a line (a tab counts to
@@ -332,4 +338,49 @@ func containsHTMLBlockStart(source []byte) bool {
 
 func containsFold(line, lowerNeedle string) bool {
 	return len(lowerNeedle) > 0 && strings.Contains(strings.ToLower(line), lowerNeedle)
+}
+
+// The bundled block scanner predates textarea as a CommonMark raw-text
+// block. Give it an equal-width spelling it recognizes, then read HTML
+// literals from the authored source by byte range.
+func protectGFMRawTextBlocks(source []byte) ([]byte, []gfmHTMLBlock) {
+	if !containsHTMLBlockStart(source) {
+		return source, nil
+	}
+	lines := sourceLines(source)
+	blocks := gfmHTMLBlocks(lines)
+	var protected []byte
+	for _, block := range blocks {
+		line := lines[block.first]
+		_, rest := leadingColumns(line.text)
+		const opener = "<textarea"
+		if len(rest) < len(opener) || !strings.EqualFold(rest[:len(opener)], opener) || !htmlTagBoundary(rest, len(opener)) {
+			continue
+		}
+		if protected == nil {
+			protected = bytes.Clone(source)
+		}
+		start := line.start + len(line.text) - len(rest)
+		copy(protected[start:], "<script  ")
+		body := asciiLower(string(source[start+len(opener) : block.end]))
+		end := strings.Index(body, "</textarea>")
+		before := body
+		if end >= 0 {
+			before = body[:end]
+			copy(protected[start+len(opener)+end:], "</script>  ")
+		}
+		for at := 0; at < len(before); {
+			i := strings.Index(before[at:], "</script>")
+			if i < 0 {
+				break
+			}
+			pos := at + i
+			protected[start+len(opener)+pos+3] = 'x'
+			at = pos + len("</script>")
+		}
+	}
+	if protected != nil {
+		return protected, blocks
+	}
+	return source, blocks
 }

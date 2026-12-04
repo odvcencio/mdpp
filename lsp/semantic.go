@@ -30,8 +30,8 @@ func (s *Server) semanticTokensFull(params SemanticTokensParams) (*SemanticToken
 	if !ok {
 		return &SemanticTokens{}, nil
 	}
-	doc, source, index, _ := open.SnapshotReady()
-	return &SemanticTokens{Data: encodeSemanticTokens(collectSemanticTokens(doc, source, index, nil), index)}, nil
+	doc, _, index, _ := open.SnapshotReady()
+	return &SemanticTokens{Data: encodeSemanticTokens(collectSemanticTokens(doc, index, nil), index)}, nil
 }
 
 func (s *Server) semanticTokensRange(params SemanticTokensRangeParams) (*SemanticTokens, error) {
@@ -39,17 +39,17 @@ func (s *Server) semanticTokensRange(params SemanticTokensRangeParams) (*Semanti
 	if !ok {
 		return &SemanticTokens{}, nil
 	}
-	doc, source, index, _ := open.SnapshotReady()
+	doc, _, index, _ := open.SnapshotReady()
 	start, ok := index.PositionToOffset(params.Range.Start)
 	if !ok {
 		start = 0
 	}
 	end, ok := index.PositionToOffset(params.Range.End)
 	if !ok {
-		end = len(source)
+		end = len(index.source)
 	}
 	filter := &byteRange{start: start, end: end}
-	return &SemanticTokens{Data: encodeSemanticTokens(collectSemanticTokens(doc, source, index, filter), index)}, nil
+	return &SemanticTokens{Data: encodeSemanticTokens(collectSemanticTokens(doc, index, filter), index)}, nil
 }
 
 type byteRange struct {
@@ -57,17 +57,16 @@ type byteRange struct {
 	end   int
 }
 
-func collectSemanticTokens(doc *mdpp.Document, source []byte, index *LineIndex, filter *byteRange) []semanticToken {
+func collectSemanticTokens(doc *mdpp.Document, index *LineIndex, filter *byteRange) []semanticToken {
 	if doc == nil || doc.Root == nil || index == nil {
 		return nil
 	}
+	source := doc.Source
 	var tokens []semanticToken
 	add := func(start, end int, typ int, mods uint32) {
+		start, end = index.originalOffset(start), index.originalOffset(end)
 		if start < 0 {
 			start = 0
-		}
-		if end > len(source) {
-			end = len(source)
 		}
 		if end <= start {
 			return

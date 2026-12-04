@@ -38,19 +38,21 @@ var storyName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]{0,63}$`)
 // the ranges of metadata fences that slide splitting removes from the AST.
 func IndexStory(doc *Document) StoryIndex {
 	var result StoryIndex
-	if doc == nil || doc.Root == nil {
+	if doc == nil || doc.Root == nil || doc.Profile() == ProfileGFM {
 		return result
 	}
 	result.sourceHadCR = doc.SourceHadCarriageReturns()
 	if documentHasSlides(doc.Root) {
 		// SplitSlides discards metadata nodes and separator ranges. Use the
 		// parser's normal bounded path to recover both without altering doc.
-		parsed, err := Parse(doc.Source)
+		parsed, err := ParseWithOptions(doc.Source, doc.ParseOptions())
 		if err != nil || parsed == nil || parsed.Root == nil {
 			return result
 		}
 		doc = parsed
 	}
+	unregister := registerSourcePositions(doc.Source)
+	defer unregister()
 	add := func(kind, name, scope string, decl bool, start, end int) {
 		result.Symbols = append(result.Symbols, StorySymbol{kind, name, scope, decl, sourceRange(doc.Source, start, end)})
 	}
@@ -60,14 +62,6 @@ func IndexStory(doc *Document) StoryIndex {
 	var visit func(*Node)
 	visit = func(n *Node) {
 		if n == nil {
-			return
-		}
-		if n.Type == NodeFrontmatter {
-			indexStoryMetadata(doc, n, scope, &result)
-			return
-		}
-		if n.Type == NodeCodeBlock && (n.Attr("language") == "yaml" || n.Attr("language") == "yml") {
-			indexStoryMetadata(doc, n, scope, &result)
 			return
 		}
 		if n.Type == NodeDiagram && n.Attr("syntax") == "sirena" {
@@ -100,12 +94,22 @@ func IndexStory(doc *Document) StoryIndex {
 			visit(child)
 		}
 	}
+	leading := true
 	for _, n := range doc.Root.Children {
-		if n.Type == NodeThematicBreak {
+		if _, ok := slideSeparatorEnd(doc.Source, n); ok {
 			slide++
 			scope = fmt.Sprintf("slide:%d", slide)
+			leading = true
 			continue
 		}
+		if n != nil && n.Type == NodeFrontmatter {
+			indexStoryMetadata(doc, n, scope, &result)
+			continue
+		}
+		if leading && isSlideYAML(n) {
+			indexStoryMetadata(doc, n, scope, &result)
+		}
+		leading = false
 		visit(n)
 	}
 	// Resolve links only when an authored slide ID exists, leaving ordinary
@@ -185,13 +189,9 @@ func indexStoryMetadata(doc *Document, n *Node, scope string, result *StoryIndex
 		return // transformed literals have no reliable source edit ranges
 	}
 	start += rel
-	var root yaml.Node
-	if yaml.Unmarshal(body, &root) != nil || len(root.Content) != 1 || root.Content[0].Kind != yaml.MappingNode {
+	mapping, _, err := decodeFrontmatter(body)
+	if err != nil || mapping == nil {
 		return
-	}
-	var values map[string]any
-	if root.Decode(&values) != nil {
-		return // invalid mappings, including duplicate keys, have no declarations
 	}
 	add := func(kind, name string, a, b int) {
 		result.Symbols = append(result.Symbols, StorySymbol{kind, name, scope, true, sourceRange(doc.Source, start+a, start+b)})
@@ -223,9 +223,8 @@ func indexStoryMetadata(doc *Document, n *Node, scope string, result *StoryIndex
 			a += len(raw) + 1
 		}
 	}
-	mapping := root.Content[0].Content
-	for i := 0; i+1 < len(mapping); i += 2 {
-		key, value := mapping[i], mapping[i+1]
+	for i := 0; i+1 < len(mapping.Content); i += 2 {
+		key, value := mapping.Content[i], mapping.Content[i+1]
 		switch key.Value {
 		case "id":
 			if a, b, _, ok := storyScalarSource(body, value); ok && storyName.MatchString(value.Value) {
@@ -464,61 +463,28 @@ func directiveSourceAttributes(doc *Document, start int) ([]sourceAttribute, err
 	for end < len(doc.Source) && doc.Source[end] != '\n' {
 		end++
 	}
-	source := doc.Source
-	var out []sourceAttribute
-	brace := bytes.IndexByte(source[start:end], '{')
-	if brace < 0 {
-		return out, nil
+	opening := string(doc.Source[start:end])
+	_, name, infoStart := splitContainerOpenLine(opening)
+	if name == "" {
+		return nil, fmt.Errorf("invalid directive opening")
 	}
-	for i := start + brace + 1; i < end; {
-		for i < end && (source[i] == ' ' || source[i] == '\t') {
-			i++
+	info := opening[infoStart:]
+	group, closed := directiveGroupSpan(info)
+	if !closed {
+		if group.End != 0 {
+			return nil, fmt.Errorf("invalid directive attributes")
 		}
-		a := i
-		for i < end && (source[i] >= 'a' && source[i] <= 'z' || source[i] >= 'A' && source[i] <= 'Z' || source[i] >= '0' && source[i] <= '9' || source[i] == '_' || source[i] == '-') {
-			i++
-		}
-		if a == i {
-			break
-		}
-		key := string(source[a:i])
-		for i < end && (source[i] == ' ' || source[i] == '\t') {
-			i++
-		}
-		if i >= end || source[i] != '=' {
-			break
-		}
-		i++
-		for i < end && (source[i] == ' ' || source[i] == '\t') {
-			i++
-		}
-		a = i
-		quote := byte(0)
-		if i < end && (source[i] == '"' || source[i] == '\'') {
-			quote = source[i]
-			i++
-			a = i
-			for i < end && source[i] != quote {
-				if source[i] == '\\' {
-					i++
-				}
-				i++
-			}
-		} else {
-			for i < end && source[i] != ' ' && source[i] != '\t' && source[i] != '}' {
-				i++
-			}
-		}
-		b := i
-		value := string(source[a:b])
-		if quote == '"' {
-			if decoded, err := strconv.Unquote("\"" + value + "\""); err == nil {
-				value = decoded
-			}
-		}
-		out = append(out, sourceAttribute{key, value, a, b})
-		if quote != 0 {
-			i++
+		return nil, nil
+	}
+	entries, valid := readDirectiveAttributes(info[group.Start:group.End])
+	if !valid {
+		return nil, fmt.Errorf("invalid directive attributes")
+	}
+	base := start + infoStart + group.Start
+	var out []sourceAttribute
+	for _, entry := range entries {
+		if entry.kind == "attribute" {
+			out = append(out, sourceAttribute{entry.key, entry.value, base + entry.span.Start, base + entry.span.End})
 		}
 	}
 	return out, nil
@@ -590,9 +556,10 @@ func EditDirectiveAttributes(doc *Document, start int, changes map[string]string
 		opening = opening[:a] + edit.NewText + opening[b:]
 	}
 	if len(missing) > 0 {
-		brace := strings.LastIndex(opening, "}")
-		if brace >= 0 {
-			opening = opening[:brace] + " " + strings.Join(missing, " ") + opening[brace:]
+		_, _, infoStart := splitContainerOpenLine(opening)
+		if group, ok := directiveGroupSpan(opening[infoStart:]); ok {
+			closeAt := infoStart + group.End - 1
+			opening = opening[:closeAt] + " " + strings.Join(missing, " ") + opening[closeAt:]
 		} else {
 			opening += " {" + strings.Join(missing, " ") + "}"
 		}

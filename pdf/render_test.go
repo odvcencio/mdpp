@@ -20,10 +20,11 @@ var (
 )
 
 func TestRenderProducesPDFBytes(t *testing.T) {
-	skipIfNoLocalChrome(t)
+	browserURL := testBrowserURL(t)
 
 	doc := mdpp.MustParse([]byte("# PDF Smoke\n\n[[toc]]\n\n## Section\n\nBody with math $x^2$.\n"))
 	out, err := Render(doc, Options{
+		BrowserURL:    browserURL,
 		RenderOptions: mdpp.RenderOptions{HeadingIDs: true, Math: mdpp.MathRaw},
 		Timeout:       60 * time.Second,
 		SettleDelay:   10 * time.Millisecond,
@@ -41,13 +42,14 @@ func TestRenderProducesPDFBytes(t *testing.T) {
 }
 
 func TestRenderCanRasterizeFirstPage(t *testing.T) {
-	skipIfNoLocalChrome(t)
+	browserURL := testBrowserURL(t)
 	if _, err := exec.LookPath("pdftoppm"); err != nil {
 		t.Skip("pdftoppm not available")
 	}
 
 	doc := mdpp.MustParse([]byte("# Raster Smoke\n\n![Diagram](images/diagram.png \"Architecture\")\n\n| A | B |\n|---|---|\n| 1 | 2 |\n"))
 	out, err := Render(doc, Options{
+		BrowserURL:    browserURL,
 		RenderOptions: mdpp.RenderOptions{HeadingIDs: true, Math: mdpp.MathRaw},
 		Timeout:       60 * time.Second,
 		SettleDelay:   10 * time.Millisecond,
@@ -94,17 +96,22 @@ func TestHelpersDefaultPaperAndMargins(t *testing.T) {
 	}
 }
 
-func skipIfNoLocalChrome(t *testing.T) {
+// An explicit remote Chrome lets the same suite run on a configured browser host.
+func testBrowserURL(t *testing.T) string {
 	t.Helper()
+	if url := os.Getenv("MDPP_TEST_BROWSER_URL"); url != "" {
+		return url
+	}
 	for _, name := range []string{"google-chrome", "google-chrome-stable", "chromium", "chromium-browser"} {
 		if _, err := exec.LookPath(name); err == nil {
 			if err := probeLocalChrome(); err != nil {
 				t.Skipf("local Chrome/Chromium is not usable: %v", err)
 			}
-			return
+			return ""
 		}
 	}
 	t.Skip("local Chrome/Chromium not available")
+	return ""
 }
 
 func probeLocalChrome() error {

@@ -22,12 +22,11 @@ type OpenDocument struct {
 	Source   []byte
 	Document *mdpp.Document
 	Index    *LineIndex
-	// parser carries retained tree-sitter state plus the AST subtree cache
-	// across incremental parses. Always non-nil for documents produced by
-	// Open / OpenAsync / ApplyChanges; cached reuse of paragraph and
-	// container-chunk subtrees is what keeps single-character edit
-	// latency low on large documents.
-	parser *mdpp.Parser
+	// parser retains the current snapshot's tree and cache. It is nil
+	// while an async open has produced only a placeholder, or after close.
+	parser  *mdpp.Parser
+	profile mdpp.ParseProfile
+	closed  bool
 	// tree mirrors parser's retained tree for legacy paths that still hand
 	// a *gotreesitter.Tree directly to mdpp.ParseIncremental. Nil when the
 	// last parse used a fallback or no parse has completed yet.
@@ -42,6 +41,7 @@ type OpenDocument struct {
 type LineIndex struct {
 	source     []byte
 	lineStarts []int
+	crlfEnds   []int
 }
 
 func NewDocumentStore() *DocumentStore {
@@ -50,7 +50,8 @@ func NewDocumentStore() *DocumentStore {
 
 func (s *DocumentStore) Open(item TextDocumentItem) *OpenDocument {
 	source := []byte(item.Text)
-	parser := mdpp.NewParser()
+	profile, _ := mdpp.ParseProfileByName(item.LanguageID)
+	parser := mdpp.NewParserWithOptions(mdpp.ParseOptions{Profile: profile})
 	doc, _ := parser.Parse(source)
 	open := &OpenDocument{
 		URI:      item.URI,
@@ -59,6 +60,7 @@ func (s *DocumentStore) Open(item TextDocumentItem) *OpenDocument {
 		Document: doc,
 		Index:    NewLineIndex(source),
 		parser:   parser,
+		profile:  profile,
 	}
 	s.mu.Lock()
 	if prev, ok := s.docs[item.URI]; ok {
@@ -76,7 +78,8 @@ func (s *DocumentStore) Open(item TextDocumentItem) *OpenDocument {
 // the initial parse has completed.
 func (s *DocumentStore) OpenAsync(item TextDocumentItem, onReady func(*OpenDocument)) *OpenDocument {
 	source := []byte(item.Text)
-	parser := mdpp.NewParser()
+	profile, _ := mdpp.ParseProfileByName(item.LanguageID)
+	parser := mdpp.NewParserWithOptions(mdpp.ParseOptions{Profile: profile})
 	open := &OpenDocument{
 		URI:     item.URI,
 		Version: item.Version,
@@ -85,7 +88,7 @@ func (s *DocumentStore) OpenAsync(item TextDocumentItem, onReady func(*OpenDocum
 		// features/index lookups don't NPE while the real parse runs.
 		Document: &mdpp.Document{Root: &mdpp.Node{Type: mdpp.NodeDocument}, Source: source},
 		Index:    NewLineIndex(source),
-		parser:   parser,
+		profile:  profile,
 		parsing:  true,
 		ready:    make(chan struct{}),
 	}
@@ -96,22 +99,21 @@ func (s *DocumentStore) OpenAsync(item TextDocumentItem, onReady func(*OpenDocum
 	s.docs[item.URI] = open
 	s.mu.Unlock()
 
-	initialVersion := item.Version
 	go func() {
 		parsed, _ := parser.Parse(source)
 		open.mu.Lock()
-		// Guard against a didChange that ran while we were parsing: only
-		// install the result if the document is still on the version the
-		// async parse was started for.
-		if open.Version == initialVersion {
+		// Until publication this parser belongs to the opening snapshot.
+		// A change (including a save at the same version) may already
+		// have installed a newer parser.
+		if open.parser == nil && !open.closed {
 			open.Document = parsed
+			open.parser = parser
+		} else {
+			parser.Close()
 		}
 		open.parsing = false
-		ch := open.ready
+		close(open.ready)
 		open.mu.Unlock()
-		if ch != nil {
-			close(ch)
-		}
 		if onReady != nil {
 			onReady(open)
 		}
@@ -129,16 +131,17 @@ func (d *OpenDocument) Wait() {
 	}
 }
 
-// Parsing reports whether an async parse is currently in flight.
+// Parsing reports whether the current snapshot still has only a placeholder.
 func (d *OpenDocument) Parsing() bool {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	return d.parsing
+	return d.parsing && d.parser == nil
 }
 
 func (d *OpenDocument) releaseTree() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.closed = true
 	if d.tree != nil {
 		d.tree.Release()
 		d.tree = nil
@@ -168,13 +171,16 @@ func (s *DocumentStore) Close(uri DocumentURI) {
 func (d *OpenDocument) ApplyChanges(version int32, changes []TextDocumentContentChangeEvent) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.closed {
+		return errors.New("document is closed")
+	}
 
 	source := append([]byte(nil), d.Source...)
 	index := NewLineIndex(source)
 
 	// Track the accumulated incremental edit when every change carries a
 	// range. A single whole-document change (nil Range) forces a full parse.
-	incremental := d.parser != nil && !d.parsing && len(changes) > 0
+	incremental := d.parser != nil && len(changes) > 0
 	type pendingEdit struct {
 		startByte, oldEndByte, newEndByte int
 		startRow, startCol                uint32
@@ -262,7 +268,7 @@ func (d *OpenDocument) ApplyChanges(version int32, changes []TextDocumentContent
 				OldEndPoint: gotreesitter.Point{Row: e.oldEndRow, Column: e.oldEndCol},
 				NewEndPoint: gotreesitter.Point{Row: e.newEndRow, Column: e.newEndCol},
 			}
-			if i == 0 {
+			if i == len(edits)-1 {
 				edit = ie
 			} else {
 				d.parser.ApplyEdit(ie)
@@ -277,7 +283,7 @@ func (d *OpenDocument) ApplyChanges(version int32, changes []TextDocumentContent
 
 	// Full parse path.
 	if d.parser == nil {
-		d.parser = mdpp.NewParser()
+		d.parser = mdpp.NewParserWithOptions(mdpp.ParseOptions{Profile: d.profile})
 	}
 	doc, _ := d.parser.Parse(source)
 	d.Document = doc
@@ -318,7 +324,9 @@ func (d *OpenDocument) Snapshot() (*mdpp.Document, []byte, *LineIndex, int32) {
 // (hover, completion, definition, formatting, semantic tokens, etc.) should
 // use this so they don't see the placeholder document for a just-opened file.
 func (d *OpenDocument) SnapshotReady() (*mdpp.Document, []byte, *LineIndex, int32) {
-	d.Wait()
+	if d.Parsing() {
+		d.Wait()
+	}
 	return d.Snapshot()
 }
 
@@ -363,9 +371,13 @@ func sourceLineBreakWidth(source []byte, offset int) int {
 
 func NewLineIndex(source []byte) *LineIndex {
 	starts := []int{0}
+	var crlfEnds []int
 	for i := 0; i < len(source); {
 		if width := sourceLineBreakWidth(source, i); width > 0 {
 			i += width
+			if width == 2 {
+				crlfEnds = append(crlfEnds, i)
+			}
 			starts = append(starts, i)
 		} else {
 			i++
@@ -374,6 +386,7 @@ func NewLineIndex(source []byte) *LineIndex {
 	return &LineIndex{
 		source:     append([]byte(nil), source...),
 		lineStarts: starts,
+		crlfEnds:   crlfEnds,
 	}
 }
 
@@ -410,6 +423,27 @@ func (i *LineIndex) OffsetToPosition(offset int) Position {
 	}
 	col := byteColumnToUTF16(i.source[start:offset])
 	return Position{Line: uint32(line), Character: uint32(col)}
+}
+
+func (i *LineIndex) parsedOffset(raw int) int {
+	return raw - sort.SearchInts(i.crlfEnds, raw+1)
+}
+
+func (i *LineIndex) originalOffset(parsed int) int {
+	extra := sort.Search(len(i.crlfEnds), func(at int) bool {
+		return i.crlfEnds[at]-at-1 > parsed
+	})
+	return min(parsed+extra, len(i.source))
+}
+
+func (i *LineIndex) originalRange(r mdpp.Range) mdpp.Range {
+	r.StartByte = i.originalOffset(r.StartByte)
+	r.EndByte = i.originalOffset(r.EndByte)
+	return r
+}
+
+func (i *LineIndex) parsedRangeToLSP(r mdpp.Range) Range {
+	return i.RangeToLSP(i.originalRange(r))
 }
 
 func (i *LineIndex) RangeToLSP(r mdpp.Range) Range {

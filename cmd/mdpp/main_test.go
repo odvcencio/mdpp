@@ -453,3 +453,57 @@ func TestProfileFlag(t *testing.T) {
 		t.Errorf("unknown profile: exit %d, stderr = %q", code, stderr.String())
 	}
 }
+
+func TestOutlineAndUniqueHeadingCLI(t *testing.T) {
+	const raw = "[[toc]]\r\n\r\n# Same\r\n\r\n# Same"
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"parse", "--outline"}, strings.NewReader(raw), &stdout, &stderr); code != exitOK {
+		t.Fatalf("parse outline: %d %s", code, stderr.String())
+	}
+	var doc jsonDocument
+	if err := json.Unmarshal(stdout.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Outline) != 2 || doc.Outline[1].ID != "same-2" || !doc.Outline[1].Editable ||
+		raw[doc.Outline[1].Section.Start:doc.Outline[1].Section.End] != "# Same" {
+		t.Fatalf("outline = %+v", doc.Outline)
+	}
+	stdout.Reset()
+	if code := run([]string{"render", "--unique-heading-ids"}, strings.NewReader(raw), &stdout, &stderr); code != exitOK {
+		t.Fatalf("render outline: %d %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), `id="same-2"`) || !strings.Contains(stdout.String(), `href="#same-2"`) {
+		t.Fatalf("inconsistent anchors: %s", stdout.String())
+	}
+}
+
+func TestRenderSlidesUsesDeckStructure(t *testing.T) {
+	source := "# One\n\n***\n\n---\n\n```yaml\nlayout: center\n```\n\n# Two\n"
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"render", "--format", "slides"}, strings.NewReader(source), &stdout, &stderr); code != exitOK {
+		t.Fatalf("render slides exit %d: %s", code, &stderr)
+	}
+	html := stdout.String()
+	if strings.Count(html, `<section class="slide"`) != 2 || !strings.Contains(html, `data-frontmatter="layout: center`) ||
+		!strings.Contains(html, "<hr") || strings.Contains(html, "<code") {
+		t.Fatalf("unexpected deck HTML: %s", html)
+	}
+}
+
+func TestFormatAndLintUseGFMProfile(t *testing.T) {
+	const yamlHeading = "---\ntitle: read me\n---\n"
+	const expected = "---\n## title: read me\n"
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"fmt", "--profile", "gfm"}, strings.NewReader(yamlHeading), &stdout, &stderr); code != exitOK || stdout.String() != expected {
+		t.Fatalf("GFM fmt exit %d, stdout = %q, stderr = %s", code, &stdout, &stderr)
+	}
+	for _, profile := range []string{"markdown++", "gfm"} {
+		stdout.Reset()
+		stderr.Reset()
+		code := run([]string{"lint", "--profile", profile, "--rules", "MDPP109"}, strings.NewReader("[[toc]]\n"), &stdout, &stderr)
+		if profile == "gfm" && (code != exitOK || stdout.Len() != 0) ||
+			profile == "markdown++" && (code != exitFindings || !strings.Contains(stdout.String(), "MDPP109")) {
+			t.Fatalf("%s lint exit %d, stdout = %q, stderr = %s", profile, code, &stdout, &stderr)
+		}
+	}
+}

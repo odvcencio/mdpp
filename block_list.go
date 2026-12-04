@@ -15,8 +15,14 @@ func annotateListTightness(doc *Document) {
 		if n.Type != NodeList || n.Range.StartLine == 0 || n.Range.EndByte > len(doc.Source) {
 			return true
 		}
-		raw := bytes.TrimRight(doc.Source[n.Range.StartByte:n.Range.EndByte], " \t\r\n")
-		if hasBlankSourceLine(raw) {
+		var loose bool
+		if doc.Profile() == ProfileGFM {
+			loose = gfmListIsLoose(doc.Source, n)
+		} else {
+			raw := bytes.TrimRight(doc.Source[n.Range.StartByte:n.Range.EndByte], " \t\r\n")
+			loose = hasBlankSourceLine(raw)
+		}
+		if loose {
 			return true
 		}
 		for _, item := range n.Children {
@@ -30,6 +36,57 @@ func annotateListTightness(doc *Document) {
 		}
 		return true
 	})
+}
+
+// Only blank lines between siblings at this level loosen a list. A
+// blank line in a code block or a looser nested list belongs to that child.
+func gfmListIsLoose(source []byte, list *Node) bool {
+	for i, item := range list.Children {
+		if i > 0 && gfmBlankLineBetween(source, list.Children[i-1], item) {
+			return true
+		}
+		for j := 1; j < len(item.Children); j++ {
+			if gfmBlankLineBetween(source, item.Children[j-1], item.Children[j]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func gfmBlankLineBetween(source []byte, before, after *Node) bool {
+	if !before.HasSourceRange() || !after.HasSourceRange() {
+		return false
+	}
+	r := before.Range
+	if r.StartByte < 0 || r.EndByte < r.StartByte || r.EndByte > len(source) ||
+		after.Range.StartByte > len(source) {
+		return false
+	}
+	content := bytes.TrimRight(source[r.StartByte:r.EndByte], " \t\n")
+	for before.Type == NodeParagraph {
+		line := bytes.LastIndexByte(content, '\n')
+		if line < 0 || len(bytes.Trim(content[line+1:], " >\t")) != 0 {
+			break
+		}
+		content = bytes.TrimRight(content[:line], " \t\n")
+	}
+	start := r.StartByte + len(content)
+	end := after.Range.StartByte
+	if start >= end {
+		return false
+	}
+	newlines := 0
+	for _, b := range source[start:end] {
+		switch b {
+		case '\n':
+			newlines++
+		case ' ', '\t', '>':
+		default:
+			return false
+		}
+	}
+	return newlines >= 2
 }
 
 func hasBlankSourceLine(source []byte) bool {
@@ -66,6 +123,9 @@ func repairListCodeTabs(doc *Document) {
 		for _, child := range n.Children {
 			if child.Type != NodeCodeBlock || child.Range.StartLine < 1 || child.Range.StartLine > len(lines) {
 				continue
+			}
+			if doc.Profile() == ProfileGFM && child.Range.StartLine == n.Range.StartLine {
+				continue // the marker line already accounted for the tab columns
 			}
 			line := lines[child.Range.StartLine-1].text
 			if !strings.ContainsRune(line, '\t') {

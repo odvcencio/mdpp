@@ -58,21 +58,24 @@ mdpp parse --json README.md
 ```
 
 Read a file as GitHub-flavoured Markdown, with every Markdown++ extension off,
-to see how GitHub reads it. `--profile gfm` works with `mdpp render` and
-`mdpp parse`; the default is `--profile markdown++`:
+to see how GitHub reads it. Use `--profile gfm` with `mdpp render`, `parse`,
+`fmt`, and `lint`. The default is `markdown++`. The language server uses GFM
+when the editor opens a document with the `gfm` language ID.
 
 ```bash
 mdpp render --profile gfm README.md
 mdpp parse --json --profile gfm README.md
+mdpp fmt --profile gfm --check README.md
+mdpp lint --profile gfm README.md
 ```
 
-In the `gfm` profile a heading, a list, a block quote or a raw HTML tag is read
-as CommonMark 0.31.2 and the GFM extensions say. Components (`<Card/>`),
+The `gfm` profile uses CommonMark block syntax and GFM extensions. Components (`<Card/>`),
 `{expressions}`, `:::` containers, `> [!NOTE]` alerts, front matter, `[[toc]]`,
 embeds, diagrams, math, footnotes, definition lists, superscript, emoji
 shortcodes, the merge of interrupted lists and the `{1-3}` fence attribute are
-off. Task list items, tables, strikethrough (one or two tildes), autolinks and
-reference links stay.
+off. GFM supports task lists, strikethrough, reference links, and bare URLs
+and email addresses in prose. Tables use the header width. Trusted raw HTML
+uses GFM's tag filter.
 
 ## Go API
 
@@ -88,7 +91,9 @@ if err != nil {
 ```
 
 In Go, `mdpp.ParseWithOptions(src, mdpp.ParseOptions{Profile: mdpp.ProfileGFM})`
-selects the same profile. `Parse` uses a deterministic work budget of 256 parser-work units per input
+selects the same profile. Use `mdpp.NewParserWithOptions` to keep that profile
+across incremental edits and `fmt.FormatWithOptions` to format in the same dialect.
+`Parse` uses a deterministic work budget of 256 parser-work units per input
 byte, with a 64,000-unit floor. Its wall-clock deadline starts at 20 seconds
 and adds 10 seconds per MiB. The deadline is a backstop for real runaways. Pass
 tighter values with `ParseOptions`, or pass a context with an earlier deadline:
@@ -135,6 +140,45 @@ out, err := pdf.Render(doc, pdf.Options{
 })
 ```
 
+## Markdown++ directives
+
+Directive attributes accept an ID, classes, and quoted or unquoted values.
+
+```markdown
+:::note "Release notes" {#release .wide status="needs review"}
+This body is Markdown.
+:::
+```
+
+Nested directives can use different colon counts. Close each directive with
+the same number of colons as its opening fence. Directive-like lines inside
+a fenced code block stay as code.
+
+The parser and source editor use the same generated attribute grammar.
+`go generate .` rebuilds it from the Go DSL in `internal/grammarcompile`.
+
+## Source ranges and metadata
+
+AST ranges index the LF-normalized `Document.Source`. Build an
+`OriginalSourceMap` with the input bytes to translate multiple ranges back
+to the original file. `doc.Outline(input)` returns heading locations and
+unique IDs. For certified top-level headings it also returns body and section
+spans suitable for edits. Set `RenderOptions.UniqueHeadingIDs` to use the
+same IDs for HTML anchors and generated table-of-contents links.
+
+```sh
+mdpp parse --outline notes.md
+mdpp render --unique-heading-ids notes.md -o notes.html
+```
+
+`ReadFrontmatter(input, 0)` reads leading YAML without parsing the Markdown
+body. It returns the opening, YAML, closing, and body spans in original bytes.
+The default scan limit is 256 KiB. Callers can distinguish absent metadata,
+malformed YAML, and a block that exceeds the scan limit.
+
+The CLI reads up to 32 MiB from stdin. The language server accepts JSON-RPC
+bodies up to 32 MiB and rejects oversized frame headers before reading a body.
+
 ## Rendering safety
 
 `RenderOptions` has three trust modes:
@@ -154,6 +198,11 @@ out, err := pdf.Render(doc, pdf.Options{
 the policy stricter, but cannot re-enable a blocked scheme.
 
 ## Story authoring
+
+`mdpp render --format slides deck.md -o deck.html` renders a deck as HTML
+sections with class `slide`. An unindented `---` thematic break starts the next
+slide. A valid YAML mapping in a slide's first fenced block supplies slide
+metadata. Use a `yaml` or `yml` fence.
 
 The LSP understands authored slide IDs and named cues in parsed YAML fences,
 `cue`/`after` motion attributes, local `#slide/cue` links, and actor declarations

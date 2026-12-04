@@ -2,6 +2,8 @@ package mdpp
 
 import (
 	"html"
+	"net/netip"
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
@@ -45,8 +47,11 @@ func renderNodeInto(r *Renderer, b *strings.Builder, n *Node) {
 		}
 		b.WriteString("<h")
 		b.WriteString(level)
-		if r.headingIDs {
-			id := slugify(collectNodeText(n))
+		if r.headingIDs || r.uniqueHeadingIDs {
+			id, ok := r.outlineIDs[n]
+			if !ok {
+				id = slugify(collectNodeText(n))
+			}
 			b.WriteString(` id="`)
 			b.WriteString(id)
 			b.WriteByte('"')
@@ -244,7 +249,11 @@ func renderNodeInto(r *Renderer, b *strings.Builder, n *Node) {
 
 	case NodeStrong:
 		b.WriteString("<strong>")
-		renderChildrenInto(r, b, n)
+		if r.flattenNestedStrong {
+			renderStrongChildren(r, b, n)
+		} else {
+			renderChildrenInto(r, b, n)
+		}
 		b.WriteString("</strong>")
 
 	case NodeStrikethrough:
@@ -260,16 +269,13 @@ func renderNodeInto(r *Renderer, b *strings.Builder, n *Node) {
 	case NodeText:
 		b.WriteString(html.EscapeString(n.Literal))
 
-	case NodeHTMLBlock:
+	case NodeHTMLBlock, NodeHTMLInline:
 		if r.unsafeHTML {
-			b.WriteString(n.Literal)
-		} else {
-			b.WriteString(html.EscapeString(n.Literal))
-		}
-
-	case NodeHTMLInline:
-		if r.unsafeHTML {
-			b.WriteString(n.Literal)
+			raw := n.Literal
+			if r.gfm && !r.disableGFMTagFilter && !r.sanitize {
+				raw = gfmTagFilter.ReplaceAllString(raw, "&lt;$1")
+			}
+			b.WriteString(raw)
 		} else {
 			b.WriteString(html.EscapeString(n.Literal))
 		}
@@ -391,7 +397,11 @@ func renderNodeInto(r *Renderer, b *strings.Builder, n *Node) {
 		b.WriteString(`<nav class="mdpp-toc" aria-label="Table of contents"`)
 		writeSourceAttrs(r, b, n)
 		b.WriteString(">\n")
-		renderChildrenInto(r, b, n)
+		if r.outlineTOC != nil {
+			renderChildrenInto(r, b, r.outlineTOC)
+		} else {
+			renderChildrenInto(r, b, n)
+		}
 		b.WriteString("</nav>\n")
 
 	case NodeDefinitionList:
@@ -649,6 +659,13 @@ func renderAdmonitionTitleInto(r *Renderer, b *strings.Builder, title string) {
 	renderChildrenInto(&titleRenderer, b, root)
 }
 
+// Tagfilter is the GFM HTML rendering rule. The sanitizer applies its
+// separate allow-list directly to raw HTML when enabled.
+var gfmTagFilter = regexp.MustCompile(`(?i)<(/?(?:title|textarea|style|xmp|iframe|noembed|noframes|script|plaintext)(?:[\t\n\r\f />]|$))`)
+
+// Keep sparse input from producing unbounded synthetic output.
+const maxImplicitTableCells = 1 << 19
+
 func renderTableInto(r *Renderer, b *strings.Builder, n *Node) {
 	aligns := parseTableAligns(n.Attrs["align"])
 	hasAlign := false
@@ -660,14 +677,19 @@ func renderTableInto(r *Renderer, b *strings.Builder, n *Node) {
 	}
 
 	// Responsive wrapper: a <div> with overflow-x:auto via CSS class.
-	b.WriteString(`<div class="mdpp-table"`)
-	writeSourceAttrs(r, b, n)
-	b.WriteString(">\n")
-	b.WriteString("<table>\n")
+	if r.gfm {
+		b.WriteString("<table")
+		writeSourceAttrs(r, b, n)
+		b.WriteString(">\n")
+	} else {
+		b.WriteString(`<div class="mdpp-table"`)
+		writeSourceAttrs(r, b, n)
+		b.WriteString(">\n<table>\n")
+	}
 
 	// Emit <colgroup> when any column has alignment so CSS can target
 	// columns and screen readers see semantic structure.
-	if hasAlign {
+	if hasAlign && !r.gfm {
 		b.WriteString("<colgroup>\n")
 		for _, a := range aligns {
 			if a == "" {
@@ -682,6 +704,7 @@ func renderTableInto(r *Renderer, b *strings.Builder, n *Node) {
 	}
 
 	hasBody := false
+	padLeft := min(maxImplicitTableCells, max(0, n.Range.EndByte-n.Range.StartByte)*32)
 	for i, row := range n.Children {
 		if row.Type != NodeTableRow {
 			continue
@@ -689,8 +712,11 @@ func renderTableInto(r *Renderer, b *strings.Builder, n *Node) {
 		if i == 0 {
 			b.WriteString("<thead>\n<tr>")
 			for ci, cell := range row.Children {
-				b.WriteString("<th scope=\"col\"")
-				writeTableAlignAttr(b, aligns, ci)
+				b.WriteString("<th")
+				if !r.gfm {
+					b.WriteString(` scope="col"`)
+				}
+				writeTableAlignAttr(b, aligns, ci, r.gfm)
 				b.WriteByte('>')
 				renderChildrenInto(r, b, cell)
 				b.WriteString("</th>")
@@ -703,11 +729,19 @@ func renderTableInto(r *Renderer, b *strings.Builder, n *Node) {
 			hasBody = true
 		}
 		b.WriteString("<tr>")
-		for ci, cell := range row.Children {
+		columns := len(row.Children)
+		if r.gfm {
+			width := len(n.Children[0].Children)
+			columns = min(width, columns+padLeft)
+			padLeft -= max(0, columns-len(row.Children))
+		}
+		for ci := 0; ci < columns; ci++ {
 			b.WriteString("<td")
-			writeTableAlignAttr(b, aligns, ci)
+			writeTableAlignAttr(b, aligns, ci, r.gfm)
 			b.WriteByte('>')
-			renderChildrenInto(r, b, cell)
+			if ci < len(row.Children) {
+				renderChildrenInto(r, b, row.Children[ci])
+			}
 			b.WriteString("</td>")
 		}
 		b.WriteString("</tr>\n")
@@ -716,7 +750,9 @@ func renderTableInto(r *Renderer, b *strings.Builder, n *Node) {
 		b.WriteString("</tbody>\n")
 	}
 	b.WriteString("</table>\n")
-	b.WriteString("</div>\n")
+	if !r.gfm {
+		b.WriteString("</div>\n")
+	}
 }
 
 // parseTableAligns splits the NodeTable `align` attribute ("left,center,,right")
@@ -725,12 +761,20 @@ func parseTableAligns(attr string) []string {
 	if attr == "" {
 		return nil
 	}
-	return strings.Split(attr, ",")
+	aligns := strings.Split(attr, ",")
+	for i, value := range aligns {
+		switch value {
+		case "left", "center", "right":
+		default:
+			aligns[i] = ""
+		}
+	}
+	return aligns
 }
 
 // writeTableAlignAttr emits ` style="text-align:<value>"` on a cell when
 // the corresponding column declares an alignment. Noop otherwise.
-func writeTableAlignAttr(b *strings.Builder, aligns []string, idx int) {
+func writeTableAlignAttr(b *strings.Builder, aligns []string, idx int, gfm bool) {
 	if idx >= len(aligns) {
 		return
 	}
@@ -738,7 +782,11 @@ func writeTableAlignAttr(b *strings.Builder, aligns []string, idx int) {
 	if a == "" {
 		return
 	}
-	b.WriteString(` style="text-align:`)
+	if gfm {
+		b.WriteString(` align="`)
+	} else {
+		b.WriteString(` style="text-align:`)
+	}
 	b.WriteString(a)
 	b.WriteByte('"')
 }
@@ -847,13 +895,31 @@ func Slugify(s string) string {
 	return slugify(s)
 }
 
+func renderStrongChildren(r *Renderer, b *strings.Builder, n *Node) {
+	for _, child := range n.Children {
+		if child.Type == NodeStrong && r.nodeRenderers[NodeStrong] == nil {
+			renderStrongChildren(r, b, child)
+		} else {
+			renderNodeInto(r, b, child)
+		}
+	}
+}
+
 // CommonMark percent-encodes backticks, backslashes, and UTF-8 bytes in link
 // destinations while leaving URL punctuation and existing escapes intact.
 func percentEncodeMarkdownURL(raw string) string {
 	var out strings.Builder
+	open, close := urlIPv6Brackets(raw)
+	safe := func(i int) bool {
+		b := raw[i]
+		if b == '[' || b == ']' {
+			return i == open || i == close
+		}
+		return b >= 0x20 && b < 0x7f && !strings.ContainsRune(" `\\\"<>", rune(b))
+	}
 	for i := 0; i < len(raw); i++ {
 		b := raw[i]
-		if b >= 0x20 && b < 0x80 && !strings.ContainsRune(" `\\\"<>", rune(b)) {
+		if safe(i) {
 			continue
 		}
 		if out.Len() == 0 {
@@ -866,7 +932,7 @@ func percentEncodeMarkdownURL(raw string) string {
 		out.WriteByte(hexDigits[b&15])
 		if i+1 < len(raw) {
 			// Continue copying plain bytes from the next iteration.
-			for i+1 < len(raw) && raw[i+1] >= 0x20 && raw[i+1] < 0x80 && !strings.ContainsRune(" `\\\"<>", rune(raw[i+1])) {
+			for i+1 < len(raw) && safe(i+1) {
 				i++
 				out.WriteByte(raw[i])
 			}
@@ -876,4 +942,31 @@ func percentEncodeMarkdownURL(raw string) string {
 		return raw
 	}
 	return out.String()
+}
+
+func urlIPv6Brackets(raw string) (int, int) {
+	start := 0
+	if strings.HasPrefix(raw, "//") {
+		start = 2
+	} else if sep := strings.Index(raw, "://"); sep > 0 && validURLScheme(raw[:sep]) {
+		start = sep + 3
+	} else {
+		return -1, -1
+	}
+	host := raw[start:]
+	if end := strings.IndexAny(host, "/?#"); end >= 0 {
+		host = host[:end]
+	}
+	if at := strings.LastIndexByte(host, '@'); at >= 0 {
+		start += at + 1
+		host = host[at+1:]
+	}
+	if len(host) > 0 && host[0] == '[' {
+		if end := strings.IndexByte(host, ']'); end > 1 {
+			if addr, err := netip.ParseAddr(host[1:end]); err == nil && addr.Is6() {
+				return start, start + end
+			}
+		}
+	}
+	return -1, -1
 }

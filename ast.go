@@ -58,20 +58,19 @@ const (
 
 // Node is a single element in the Markdown AST.
 type Node struct {
-	Type     NodeType
-	Children []*Node
-	Literal  string
-	Attrs    map[string]string
-	Range    Range
+	// referenceSuffix records the source spelling of an unresolved reference
+	// while its inline children are being parsed.
+	referenceSuffix *string
+	Type            NodeType
+	Children        []*Node
+	Literal         string
+	Attrs           map[string]string
+	Range           Range
 
 	// raw is the source text of a Text node whose Literal was decoded from it
 	// (escapes and entities), so that splitting at line ends uses source
 	// positions. It is empty when Literal is the source text.
 	raw string
-
-	// referenceSuffix retains the source suffix when an unresolved reference
-	// link has parsed inline children; nil preserves the legacy raw fallback.
-	referenceSuffix *string
 }
 
 // Range identifies a node's byte span in Document.Source.
@@ -160,15 +159,21 @@ type Document struct {
 	linkRefDefs     map[string]linkRefDef
 	diagnostics     []Diagnostic
 	sourceHadCR     bool
-	profile         ParseProfile
+	parseOptions    ParseOptions
 }
 
 // Profile returns the dialect that the document was parsed as.
 func (d *Document) Profile() ParseProfile {
+	return d.ParseOptions().Profile
+}
+
+// ParseOptions returns the options used to read the document. A source tool
+// can pass them back to ParseWithOptions when checking a proposed edit.
+func (d *Document) ParseOptions() ParseOptions {
 	if d == nil {
-		return ProfileMarkdownPlus
+		return ParseOptions{}
 	}
-	return d.profile
+	return d.parseOptions
 }
 
 // SourceHadCarriageReturns reports whether the input to Parse contained CR

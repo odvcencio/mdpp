@@ -34,6 +34,9 @@ type ParseOptions struct {
 	Deadline time.Duration
 	// Profile selects the dialect to read. The zero value is Markdown++.
 	Profile ParseProfile
+	// DisableBareAutolinks leaves unbracketed URLs and addresses as prose in
+	// the GFM profile. Angle-bracket autolinks are still recognized.
+	DisableBareAutolinks bool
 }
 
 type parseBudget struct {
@@ -150,7 +153,7 @@ func (b *parseBudget) remaining() time.Duration {
 }
 
 func (b *parseBudget) noteTreeStop(tree *gotreesitter.Tree) {
-	if b == nil || tree == nil {
+	if b == nil || tree == nil || !tree.ParseStoppedEarly() {
 		return
 	}
 	switch tree.ParseStopReason() {
@@ -170,6 +173,8 @@ func (b *parseBudget) noteTreeStop(tree *gotreesitter.Tree) {
 		b.hit = "parser node budget"
 	case gotreesitter.ParseStopMemoryBudget:
 		b.hit = "parser memory budget"
+	default:
+		b.hit = "grammar stopped early (" + string(tree.ParseStopReason()) + ")"
 	}
 }
 

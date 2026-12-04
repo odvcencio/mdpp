@@ -111,7 +111,7 @@ func BenchmarkMarkdownBlockIncrementalChanged256KiB(b *testing.B) {
 		NewEndPoint: markdownEditorPointForOffset(sourceA, offset),
 	}
 
-	tree, err := parsePooled(blockLang(), mdEntry, sourceA)
+	tree, err := parsePooled(blockLang(), nil, sourceA)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -132,7 +132,7 @@ func BenchmarkMarkdownBlockIncrementalChanged256KiB(b *testing.B) {
 			edit = deleteEdit
 		}
 		tree.Edit(edit)
-		next, parseErr := parseIncrementalFromTree(blockLang(), mdEntry, source, tree)
+		next, parseErr := parseIncrementalFromTree(blockLang(), nil, source, tree)
 		if parseErr != nil {
 			b.Fatal(parseErr)
 		}
@@ -146,7 +146,7 @@ func BenchmarkMarkdownBlockIncrementalChanged256KiB(b *testing.B) {
 
 func BenchmarkMarkdownCachedASTRebuild256KiB(b *testing.B) {
 	source, _ := makeMarkdownEditorBenchmarkSource(256 << 10)
-	tree, err := parsePooled(blockLang(), mdEntry, source)
+	tree, err := parsePooled(blockLang(), nil, source)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -168,7 +168,7 @@ func BenchmarkMarkdownCachedASTRebuild256KiB(b *testing.B) {
 
 func BenchmarkMarkdownCachedASTPostProcess256KiB(b *testing.B) {
 	source, _ := makeMarkdownEditorBenchmarkSource(256 << 10)
-	tree, err := parsePooled(blockLang(), mdEntry, source)
+	tree, err := parsePooled(blockLang(), nil, source)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -191,7 +191,7 @@ func BenchmarkMarkdownCachedASTPostProcess256KiB(b *testing.B) {
 
 func BenchmarkMarkdownLinkRefCollection256KiB(b *testing.B) {
 	source, _ := makeMarkdownEditorBenchmarkSource(256 << 10)
-	tree, err := parsePooled(blockLang(), mdEntry, source)
+	tree, err := parsePooled(blockLang(), nil, source)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -202,7 +202,7 @@ func BenchmarkMarkdownLinkRefCollection256KiB(b *testing.B) {
 	b.SetBytes(int64(len(source)))
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_ = collectLinkRefDefs(bound, bound.RootNode(), false)
+		_ = collectLinkRefDefs(bound, bound.RootNode(), false, nil)
 	}
 }
 

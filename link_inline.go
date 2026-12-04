@@ -188,7 +188,7 @@ func parseBracketDestination(text string, open int) (href, title string, end int
 					break
 				}
 				depth--
-			} else if c == '<' || c == '>' || isLinkSpace(c) {
+			} else if c <= ' ' || c == 0x7f {
 				break
 			}
 			i++

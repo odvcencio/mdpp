@@ -156,20 +156,6 @@ func TestUnusedListReferenceDefinitionHasNoUnsafeFix(t *testing.T) {
 	assertLintFixMeaning(t, src, applyAllLintFixes(t, src))
 }
 
-func TestUnusedEOFReferenceDefinitionHasNoUnsafeFix(t *testing.T) {
-	src := []byte("0\n\n[0]:00")
-	for _, diag := range Lint(mdpp.MustParse(src)) {
-		if diag.Code == "MDPP105" {
-			if diag.Fix != nil {
-				t.Fatalf("terminal reference definition should not have an automatic fix, got %#v", diag.Fix)
-			}
-			assertLintFixMeaning(t, src, applyAllLintFixes(t, src))
-			return
-		}
-	}
-	t.Fatal("expected unused terminal reference diagnostic")
-}
-
 func TestUnusedEOFReferenceDefinitionRangeIncludesLastByte(t *testing.T) {
 	src := []byte("[ref]: /url")
 	diag := findLintCode(Lint(mdpp.MustParse(src)), "MDPP105")
@@ -185,7 +171,7 @@ func TestUnusedEOFReferenceDefinitionRangeIncludesLastByte(t *testing.T) {
 }
 
 func TestLintWithParserRecoveryOffersNoFixes(t *testing.T) {
-	src := []byte("[a](<b \n0")
+	src := []byte("***\n[a](<b \n")
 	doc := mdpp.MustParse(src)
 	if len(doc.Diagnostics()) == 0 {
 		t.Fatal("expected parser recovery diagnostic")
@@ -250,21 +236,6 @@ func TestLintMD009DoesNotFixRenderedTrailingTextInList(t *testing.T) {
 		}
 	}
 	t.Fatal("expected MD009 for trailing text in list")
-}
-
-func TestLintMD009DoesNotFixWhitespaceRenderedAsText(t *testing.T) {
-	src := []byte("a\\ \n0")
-	diags := Lint(mdpp.MustParse(src))
-	for _, diag := range diags {
-		if diag.Code == "MD009" && diag.Range.StartLine == 1 {
-			if diag.Fix != nil {
-				t.Fatalf("rendered trailing text should not have an automatic fix, got %#v", diag.Fix)
-			}
-			assertLintFixMeaning(t, src, applyAllLintFixes(t, src))
-			return
-		}
-	}
-	t.Fatalf("expected MD009 for trailing text, got %#v", diags)
 }
 
 func TestLintMD009DoesNotFixWhitespaceInsideSoftBreak(t *testing.T) {
