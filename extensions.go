@@ -24,6 +24,7 @@ func postProcess(doc *Document, ctx *parseCtx) {
 	flattenDocumentNodes(doc.Root)
 	mergeAdjacentTables(doc)
 	walkNodes(doc.Root, func(n *Node, parent *Node, index int) bool {
+		trimContinuationIndent(n)
 		if n.Type == NodeBlockquote {
 			stripQuoteContinuationMarkers(n)
 		}
@@ -38,8 +39,8 @@ func postProcess(doc *Document, ctx *parseCtx) {
 	processBlockquoteHeadings(doc.Root, doc.Source)
 	footnoteDefs := processFootnotes(doc.Root)
 	processInlineMath(doc.Root, doc.Source)
-	processSuperscripts(doc.Root)
-	processEmojiShortcodes(doc.Root)
+	processSuperscripts(doc.Root, doc.Source)
+	processEmojiShortcodes(doc.Root, doc.Source)
 
 	// Append referenced footnote definitions at the end of the document.
 	for _, def := range footnoteDefs {
@@ -53,7 +54,7 @@ func postProcess(doc *Document, ctx *parseCtx) {
 	// before processTOC (TOC consumers do not depend on it) but after
 	// admonition + footnote processing so footnote shortcut links are
 	// not mis-resolved as link refs.
-	processReferenceLinks(doc)
+	finishReferenceLinks(doc, ctx)
 
 	// Stitch interrupted lists: tree-sitter-markdown (per CommonMark) treats
 	// a blank-line-separated, non-indented paragraph between two list items
@@ -67,7 +68,7 @@ func postProcess(doc *Document, ctx *parseCtx) {
 	processDefinitionLists(doc.Root)
 
 	// Auto-embeds: `[[embed:url]]` on its own line → NodeAutoEmbed.
-	processAutoEmbeds(doc.Root)
+	processAutoEmbeds(doc)
 
 	// TOC runs last so every heading in the final AST is accounted for.
 	processTOC(doc)
@@ -78,8 +79,14 @@ func postProcess(doc *Document, ctx *parseCtx) {
 	// Components run before expressions so component props are not scanned as
 	// interpolations. Slide splitting is deliberately NOT here — it changes the
 	// document shape and is opt-in via SplitSlides / Document.Slides.
-	processComponents(doc.Root)
-	processExpressions(doc.Root)
+	processComponents(doc.Root, doc.Source)
+	processExpressions(doc.Root, doc.Source)
+}
+
+func finishReferenceLinks(doc *Document, ctx *parseCtx) {
+	if ctx == nil || !ctx.deferReferenceLinks {
+		processReferenceLinks(doc)
+	}
 }
 
 // processReferenceLinks walks the AST and, for every NodeLink that has a
@@ -633,7 +640,7 @@ func processInlineMath(root *Node, source []byte) {
 		}
 		text = strings.TrimSpace(text)
 		match := mathBlockRe.FindStringSubmatch(text)
-		if match == nil {
+		if match == nil || isEscapedByte(text, len(text)-2) {
 			continue
 		}
 		root.Children[i] = &Node{
@@ -644,7 +651,7 @@ func processInlineMath(root *Node, source []byte) {
 	}
 
 	// Second: handle inline math $...$
-	processInlinePattern(root, mathInlineRe, func(match []string) *Node {
+	processInlinePattern(root, source, mathInlineRe, "$", "$", func(match []string) *Node {
 		return &Node{
 			Type:    NodeMathInline,
 			Literal: match[1],
@@ -657,8 +664,8 @@ func processInlineMath(root *Node, source []byte) {
 var superscriptRe = regexp.MustCompile(`\^([^\^\s]+?)\^`)
 
 // processSuperscripts converts ^text^ patterns in text nodes to superscript nodes.
-func processSuperscripts(root *Node) {
-	processInlinePattern(root, superscriptRe, func(match []string) *Node {
+func processSuperscripts(root *Node, source []byte) {
+	processInlinePattern(root, source, superscriptRe, "^", "^", func(match []string) *Node {
 		return &Node{
 			Type:    NodeSuperscript,
 			Literal: match[1],
@@ -771,12 +778,17 @@ var autoEmbedDirectiveRe = regexp.MustCompile(`^\[\[embed:\s*(\S.*?)\s*\]\]$`)
 // text matches `[[embed:<url>]]` with a NodeAutoEmbed carrying the url as
 // the `src` attribute and the provider name (if recognizable) as `provider`.
 // Inline occurrences remain literal.
-func processAutoEmbeds(root *Node) {
-	if root == nil {
+func processAutoEmbeds(doc *Document) {
+	if doc.Root == nil {
 		return
 	}
-	for i, child := range root.Children {
+	for i, child := range doc.Root.Children {
 		if child == nil || child.Type != NodeParagraph {
+			continue
+		}
+		authored := strings.TrimSpace(authoredNodeText(child, doc.Source))
+		if !autoEmbedDirectiveRe.MatchString(authored) || isEscapedByte(authored, len(authored)-2) ||
+			isEscapedByte(authored, len(authored)-1) {
 			continue
 		}
 		text := strings.TrimSpace(collectSurfaceText(child))
@@ -790,7 +802,7 @@ func processAutoEmbeds(root *Node) {
 			Attrs: map[string]string{"src": url, "provider": detectEmbedProvider(url)},
 			Range: child.Range,
 		}
-		root.Children[i] = embed
+		doc.Root.Children[i] = embed
 	}
 }
 
@@ -975,7 +987,7 @@ func processTOC(doc *Document) {
 		if child.Type != NodeParagraph {
 			continue
 		}
-		text := strings.TrimSpace(collectSurfaceText(child))
+		text := strings.TrimSpace(authoredNodeText(child, doc.Source))
 		if !tocDirectiveRe.MatchString(text) {
 			continue
 		}
@@ -983,6 +995,14 @@ func processTOC(doc *Document) {
 		toc.Range = child.Range
 		doc.Root.Children[i] = toc
 	}
+}
+
+func authoredNodeText(n *Node, source []byte) string {
+	r := n.Range
+	if r.StartLine == 0 || r.StartByte < 0 || r.EndByte < r.StartByte || r.EndByte > len(source) {
+		return ""
+	}
+	return string(source[r.StartByte:r.EndByte])
 }
 
 // collectSurfaceText reconstructs the raw-ish surface text of a node subtree,
@@ -1097,7 +1117,7 @@ func walkNodesRecursive(n *Node, parent *Node, index int, fn func(*Node, *Node, 
 
 // processInlinePattern scans all text nodes in the AST for a regex pattern,
 // splitting text nodes to insert new nodes created by the factory function.
-func processInlinePattern(root *Node, re *regexp.Regexp, factory func(match []string) *Node) {
+func processInlinePattern(root *Node, source []byte, re *regexp.Regexp, opening, closing string, factory func(match []string) *Node) {
 	walkNodes(root, func(n *Node, parent *Node, index int) bool {
 		if len(n.Children) == 0 {
 			return true
@@ -1110,7 +1130,7 @@ func processInlinePattern(root *Node, re *regexp.Regexp, factory func(match []st
 				newChildren = append(newChildren, child)
 				continue
 			}
-			split := splitTextByPattern(child, re, factory)
+			split := splitTextByPattern(child, source, re, opening, closing, factory)
 			if len(split) == 1 && split[0].Type == NodeText {
 				newChildren = append(newChildren, child)
 				continue
@@ -1214,15 +1234,13 @@ func (m *textSpanMapper) span(a, b int) (Range, string) {
 // removed) the offsets are mapped through the source text, and a node whose
 // source text cannot be established has no range. A text fragment keeps the
 // raw source text of its part, so that a later pass can map it again.
-func splitTextByPattern(n *Node, re *regexp.Regexp, factory func(match []string) *Node) []*Node {
-	text, base := n.Literal, n.Range
-	locs := re.FindAllStringSubmatchIndex(text, -1)
-	if len(locs) == 0 {
-		return []*Node{textNodeRange(text, base)}
+func splitTextByPattern(n *Node, source []byte, re *regexp.Regexp, opening, closing string, factory func(match []string) *Node) []*Node {
+	text := n.Literal
+	loc := re.FindStringSubmatchIndex(text)
+	if loc == nil {
+		return []*Node{n}
 	}
-
 	mapper := newTextSpanMapper(n)
-	// fragment makes a text node for text[a:b] that keeps its raw source.
 	fragment := func(a, b int) *Node {
 		r, raw := mapper.span(a, b)
 		node := &Node{Type: NodeText, Literal: text[a:b], Range: r}
@@ -1233,33 +1251,63 @@ func splitTextByPattern(n *Node, re *regexp.Regexp, factory func(match []string)
 	}
 
 	var nodes []*Node
-	cursor := 0
-
-	for _, loc := range locs {
-		if loc[0] > cursor {
-			nodes = append(nodes, fragment(cursor, loc[0]))
-		}
-
-		match := make([]string, len(loc)/2)
-		for i := 0; i < len(loc)/2; i++ {
-			if loc[i*2] >= 0 && loc[i*2+1] >= 0 {
-				match[i] = text[loc[i*2]:loc[i*2+1]]
+	cursor, search := 0, 0
+	for loc != nil {
+		start, end := search+loc[0], search+loc[1]
+		if !mapper.authoredDelimiter(source, start, opening) || !mapper.authoredDelimiter(source, end-len(closing), closing) {
+			// An invalid closer can also be the opener of the next match.
+			search = start + len(opening)
+		} else {
+			match := make([]string, len(loc)/2)
+			for i := range match {
+				if a, b := loc[i*2], loc[i*2+1]; a >= 0 && b >= a {
+					match[i] = text[search+a : search+b]
+				}
 			}
+			if node := factory(match); node != nil && node.Type != NodeText {
+				if start > cursor {
+					nodes = append(nodes, fragment(cursor, start))
+				}
+				node.Range, _ = mapper.span(start, end)
+				nodes = append(nodes, node)
+				cursor = end
+			}
+			search = end
 		}
-
-		node := factory(match)
-		if node != nil {
-			node.Range, _ = mapper.span(loc[0], loc[1])
-			nodes = append(nodes, node)
-		}
-		cursor = loc[1]
+		loc = re.FindStringSubmatchIndex(text[search:])
 	}
-
+	if len(nodes) == 0 {
+		return []*Node{n}
+	}
 	if cursor < len(text) {
 		nodes = append(nodes, fragment(cursor, len(text)))
 	}
-
 	return nodes
+}
+
+func (m *textSpanMapper) authoredDelimiter(source []byte, offset int, delimiter string) bool {
+	if !m.ok {
+		return source == nil
+	}
+	start, end := offset, offset+len(delimiter)
+	if m.offsets != nil {
+		start, end = m.offsets[start], m.offsets[end]
+	}
+	if m.src[start:end] != delimiter || isEscapedByte(m.src, start) {
+		return false
+	}
+	if source == nil {
+		return true
+	}
+	start, end = m.base.StartByte+start, m.base.StartByte+end
+	if start < 0 || end > len(source) || string(source[start:end]) != delimiter {
+		return false
+	}
+	escaped := false
+	for at := start - 1; at >= 0 && source[at] == '\\'; at-- {
+		escaped = !escaped
+	}
+	return !escaped
 }
 
 // cleanedTextCopy returns a copy of the text node n whose literal is what
@@ -1391,7 +1439,7 @@ func postProcessGFM(doc *Document) {
 	flattenDocumentNodes(doc.Root)
 	mergeAdjacentTables(doc)
 	walkNodes(doc.Root, func(n *Node, parent *Node, index int) bool {
-		trimGFMLineIndent(n)
+		trimContinuationIndent(n)
 		switch n.Type {
 		case NodeBlockquote:
 			stripQuoteContinuationMarkers(n)

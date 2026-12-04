@@ -117,7 +117,7 @@ func (d *Document) extractFrontmatter() {
 // extractFrontmatterCtx is extractFrontmatter for a parse that reads the
 // profile of ctx. The GFM profile has no front matter.
 func (d *Document) extractFrontmatterCtx(ctx *parseCtx) {
-	if d.Source == nil || ctx.gfm() {
+	if d.Source == nil || !ctx.allowsFrontmatter() {
 		return
 	}
 	block, err := ReadFrontmatter(d.Source, 0)

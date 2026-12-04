@@ -648,10 +648,11 @@ func isAdmonitionContainer(name string) bool {
 
 func renderAdmonitionTitleInto(r *Renderer, b *strings.Builder, title string) {
 	root := newNode(NodeDocument)
-	root.Children = parseInline(title, nil)
-	processInlineMath(root, nil)
-	processSuperscripts(root)
-	processEmojiShortcodes(root)
+	source := []byte(title)
+	root.Children = parseInlineAt(title, source, 0, nil)
+	processInlineMath(root, source)
+	processSuperscripts(root, source)
+	processEmojiShortcodes(root, source)
 
 	titleRenderer := *r
 	titleRenderer.unsafeHTML = false

@@ -7,16 +7,17 @@ import (
 	"github.com/odvcencio/gotreesitter"
 )
 
-// protectGFMFenceContent stops the block scanner from taking indented
+// protectMarkdownFenceContent stops the block scanner from taking indented
 // delimiter runs as closing fences. Replacements keep byte offsets and
 // lines intact. Conversion takes the code content from the original source.
-func protectGFMFenceContent(source []byte) []byte {
+func protectMarkdownFenceContent(source []byte, frontmatterEnd int) []byte {
 	if !bytes.Contains(source, []byte("```")) && !bytes.Contains(source, []byte("~~~")) {
 		return source
 	}
-	lines := sourceLines(source)
+	body := source[frontmatterEnd:]
+	lines := sourceLines(body)
 	var htmlBlocks []gfmHTMLBlock
-	if containsHTMLBlockStart(source) {
+	if containsHTMLBlockStart(body) {
 		htmlBlocks = gfmHTMLBlocks(lines)
 	}
 	var protected []byte
@@ -52,8 +53,8 @@ func protectGFMFenceContent(source []byte) []byte {
 		if protected == nil {
 			protected = bytes.Clone(source)
 		}
-		start := line.start + len(line.text) - len(text)
-		for j := start; j < start+count; j++ {
+		offset := frontmatterEnd + line.start + len(line.text) - len(text)
+		for j := offset; j < offset+count; j++ {
 			protected[j] = 'x'
 		}
 	}
@@ -107,7 +108,7 @@ func dedentFencedCode(text string, columns int) string {
 
 // The inline grammar can leave source indentation after a line break
 // in the text. Whitespace inside code spans stays literal.
-func trimGFMLineIndent(n *Node) {
+func trimContinuationIndent(n *Node) {
 	for i := 1; i < len(n.Children); i++ {
 		child := n.Children[i]
 		prev := n.Children[i-1].Type
