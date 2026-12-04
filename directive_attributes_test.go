@@ -1,0 +1,48 @@
+package mdpp
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+func TestDirectiveGrammarSharesAttributesWithEdits(t *testing.T) {
+	input := "`not a directive`\n\n" +
+		`:::motion "Intro {draft} and \"notes\"" {#opening .wide cue = arrival after='intro' label="Room } A"}` +
+		"\nBody\n:::\n"
+	doc := MustParse([]byte(input))
+	dirs := doc.Root.Find(NodeContainerDirective)
+	if len(dirs) != 1 || !doc.StructureCertified() {
+		t.Fatalf("directive: %v\n%s", doc.Diagnostics(), fullNodeDump(doc.Root))
+	}
+	node := dirs[0]
+	var attrs map[string]string
+	if err := json.Unmarshal([]byte(node.Attr("attrs")), &attrs); err != nil {
+		t.Fatal(err)
+	}
+	if node.Attr("id") != "opening" || node.Attr("class") != "wide" ||
+		node.Attr("title") != `Intro {draft} and "notes"` || attrs["label"] != "Room } A" || attrs["cue"] != "arrival" {
+		t.Fatalf("directive %v with attributes %v", node.Attrs, attrs)
+	}
+
+	edit, err := EditDirectiveAttributes(doc, node.Range.StartByte, map[string]string{"cue": "next", "mode": "rehearsal"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `:::motion "Intro {draft} and \"notes\"" {#opening .wide cue = next after='intro' label="Room } A" mode="rehearsal"}`
+	if edit.NewText != want || !strings.HasPrefix(input[edit.Range.EndByte:], "\nBody\n") {
+		t.Fatalf("directive edit = %+v, want %q", edit, want)
+	}
+}
+
+func TestMalformedDirectiveAttributesWithholdEdits(t *testing.T) {
+	source := []byte(":::note {title=\"unclosed}\nbody\n:::\n")
+	doc := MustParse(source)
+	if doc.StructureCertified() || len(doc.Root.Find(NodeContainerDirective)) != 1 ||
+		len(doc.Diagnostics()) != 1 || doc.Diagnostics()[0].Code != DiagDirectiveAttributes {
+		t.Fatalf("directive diagnostics: %v", doc.Diagnostics())
+	}
+	if _, err := EditDirectiveAttributes(doc, 0, map[string]string{"title": "fixed"}); err == nil {
+		t.Fatal("malformed group offered an attribute edit")
+	}
+}

@@ -64,6 +64,7 @@ func runRender(args []string, stdin io.Reader, stdout io.Writer, stderr io.Write
 	unsafeHTML := fs.Bool("unsafe-html", false, "allow raw HTML passthrough")
 	headingIDs := fs.Bool("heading-ids", true, "render heading id attributes")
 	noHeadingIDs := fs.Bool("no-heading-ids", false, `skip auto id="..." on headings`)
+	uniqueHeadingIDs := fs.Bool("unique-heading-ids", false, "use unique heading IDs and matching TOC links")
 	highlight := fs.Bool("highlight", false, "render highlighted code")
 	hardWraps := fs.Bool("hard-wraps", false, "render soft line breaks as <br>")
 	wrapEmoji := fs.Bool("emoji", false, "wrap emoji in accessible spans")
@@ -79,13 +80,11 @@ func runRender(args []string, stdin io.Reader, stdout io.Writer, stderr io.Write
 		stdfmt.Fprintln(stderr, "mdpp render: expected at most one input file")
 		return exitError
 	}
-	switch strings.ToLower(*format) {
-	case "", "html":
+	outputFormat := strings.ToLower(*format)
+	switch outputFormat {
+	case "", "html", "slides":
 	case "pdf":
 		stdfmt.Fprintln(stderr, "mdpp render: PDF rendering moved to m31labs.dev/mdpp/pdf")
-		return exitError
-	case "slides":
-		stdfmt.Fprintln(stderr, "mdpp render: --format slides is reserved and not implemented")
 		return exitError
 	default:
 		stdfmt.Fprintf(stderr, "mdpp render: unknown output format %q\n", *format)
@@ -116,6 +115,10 @@ func runRender(args []string, stdin io.Reader, stdout io.Writer, stderr io.Write
 		return exitError
 	}
 
+	renderOpts.UniqueHeadingIDs = *uniqueHeadingIDs && !*noHeadingIDs
+	if outputFormat == "slides" {
+		mdpp.SplitSlides(doc)
+	}
 	out, err := mdpp.Render(doc, renderOpts)
 	if err != nil {
 		stdfmt.Fprintf(stderr, "mdpp render: %v\n", err)
@@ -134,6 +137,7 @@ func runParse(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer
 	compact := fs.Bool("compact", false, "write compact JSON")
 	pretty := fs.Bool("pretty", true, "pretty-print JSON")
 	diagnosticsOnly := fs.Bool("diagnostics-only", false, "emit only diagnostics, suppressing the AST")
+	includeOutline := fs.Bool("outline", false, "include the outline with original-byte section spans")
 	profile := fs.String("profile", "markdown++", `dialect to read: "markdown++" or "gfm"`)
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
@@ -178,6 +182,9 @@ func runParse(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer
 		Headings:    doc.Headings(),
 		TOC:         doc.TableOfContents(),
 	}
+	if *includeOutline {
+		payload.Outline = doc.Outline(src)
+	}
 	return writeJSON(stdout, stderr, "mdpp parse", payload, *compact || !*pretty)
 }
 
@@ -188,12 +195,19 @@ func runFormat(args []string, stdin io.Reader, stdout io.Writer, stderr io.Write
 	check := fs.Bool("check", false, "report files that are not formatted")
 	diff := fs.Bool("diff", false, "print a simple before/after diff for unformatted files")
 	stdinFilepath := fs.String("stdin-filepath", "", "path to use for stdin diagnostics")
+	profile := fs.String("profile", "markdown++", `dialect to read: "markdown++" or "gfm"`)
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			return exitOK
 		}
 		return exitError
 	}
+	parseProfile, ok := mdpp.ParseProfileByName(*profile)
+	if !ok {
+		stdfmt.Fprintf(stderr, "mdpp fmt: unknown profile %q (want markdown++ or gfm)\n", *profile)
+		return exitError
+	}
+	parseOptions := mdpp.ParseOptions{Profile: parseProfile}
 	if boolCount(*write, *check, *diff) > 1 {
 		stdfmt.Fprintln(stderr, "mdpp fmt: --write, --check, and --diff are mutually exclusive")
 		return exitError
@@ -209,7 +223,7 @@ func runFormat(args []string, stdin io.Reader, stdout io.Writer, stderr io.Write
 				stdfmt.Fprintln(stderr, "mdpp fmt: -w cannot be used with stdin")
 				return exitError
 			}
-			changed, err := formatFile(path)
+			changed, err := formatFile(path, parseOptions)
 			if err != nil {
 				stdfmt.Fprintf(stderr, "mdpp fmt: %v\n", err)
 				return exitError
@@ -234,7 +248,7 @@ func runFormat(args []string, stdin io.Reader, stdout io.Writer, stderr io.Write
 		if path == "-" && *stdinFilepath != "" {
 			name = *stdinFilepath
 		}
-		formatted, err := mdppfmt.Format(src)
+		formatted, err := mdppfmt.FormatWithOptions(src, parseOptions)
 		if err != nil {
 			stdfmt.Fprintf(stderr, "mdpp fmt: %v\n", err)
 			return exitError
@@ -279,12 +293,19 @@ func runLint(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer)
 	quiet := fs.Bool("quiet", false, "suppress info and hint diagnostics")
 	fs.Bool("no-color", false, "accepted for compatibility; output is currently plain")
 	fix := fs.Bool("fix", false, "apply available single-edit fixes to files")
+	profile := fs.String("profile", "markdown++", `dialect to read: "markdown++" or "gfm"`)
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			return exitOK
 		}
 		return exitError
 	}
+	parseProfile, ok := mdpp.ParseProfileByName(*profile)
+	if !ok {
+		stdfmt.Fprintf(stderr, "mdpp lint: unknown profile %q (want markdown++ or gfm)\n", *profile)
+		return exitError
+	}
+	parseOptions := mdpp.ParseOptions{Profile: parseProfile}
 	outputFormat := strings.ToLower(*format)
 	switch strings.ToLower(*format) {
 	case "", "text", "plain", "human":
@@ -320,7 +341,7 @@ func runLint(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer)
 			stdfmt.Fprintf(stderr, "mdpp lint: %v\n", err)
 			return exitError
 		}
-		doc, err := mdpp.Parse(src)
+		doc, err := mdpp.ParseWithOptions(src, parseOptions)
 		if err != nil {
 			stdfmt.Fprintf(stderr, "mdpp lint: parse %s: %v\n", name, err)
 			return exitError
@@ -401,11 +422,16 @@ func optionalArg(args []string) string {
 	return args[0]
 }
 
+const maxStdinBytes = 32 << 20
+
 func readInput(path string, stdin io.Reader) ([]byte, string, error) {
 	if path == "" || path == "-" {
-		src, err := io.ReadAll(stdin)
+		src, err := io.ReadAll(io.LimitReader(stdin, maxStdinBytes+1))
 		if err != nil {
 			return nil, "<stdin>", stdfmt.Errorf("read stdin: %w", err)
+		}
+		if len(src) > maxStdinBytes {
+			return nil, "<stdin>", stdfmt.Errorf("stdin exceeds %d bytes", maxStdinBytes)
 		}
 		return src, "<stdin>", nil
 	}
@@ -500,12 +526,12 @@ func parseMathOption(mode string) (mdpp.MathOption, error) {
 	}
 }
 
-func formatFile(path string) (bool, error) {
+func formatFile(path string, parseOptions mdpp.ParseOptions) (bool, error) {
 	src, err := os.ReadFile(path)
 	if err != nil {
 		return false, stdfmt.Errorf("read %s: %w", path, err)
 	}
-	formatted, err := mdppfmt.Format(src)
+	formatted, err := mdppfmt.FormatWithOptions(src, parseOptions)
 	if err != nil {
 		return false, stdfmt.Errorf("%s: %w", path, err)
 	}
@@ -707,6 +733,7 @@ type jsonDocument struct {
 	Root        *jsonNode             `json:"root"`
 	Frontmatter map[string]any        `json:"frontmatter,omitempty"`
 	Diagnostics []jsonParseDiagnostic `json:"diagnostics,omitempty"`
+	Outline     []mdpp.OutlineEntry   `json:"outline,omitempty"`
 	Headings    []mdpp.Heading        `json:"headings,omitempty"`
 	TOC         []mdpp.TOCEntry       `json:"toc,omitempty"`
 }

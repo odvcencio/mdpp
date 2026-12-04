@@ -217,9 +217,6 @@ func TestCRLFNormalization(t *testing.T) {
 }
 
 func TestDeepListNestingBeyond4Levels(t *testing.T) {
-	// Wired: parseDeepNestedListDocument reconstructs the list tree from
-	// indent levels when the document is pure list and any item is at
-	// depth 5 or deeper.
 	var buf strings.Builder
 	for i := 0; i < 6; i++ {
 		buf.WriteString(strings.Repeat("  ", i) + "- level " + string(rune('0'+i)) + "\n")

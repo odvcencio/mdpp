@@ -350,6 +350,11 @@ func (s *commentScan) titleEnd(i int) int {
 // stays with that link, so the link keeps its shape; the reader meets the
 // comment again when it parses the link text.
 func parseInlineAt(text string, source []byte, baseOffset int, ctx *parseCtx) []*Node {
+	if ctx.gfm() {
+		if nodes, ok := parseGFMBracketInlines(text, source, baseOffset, ctx); ok {
+			return nodes
+		}
+	}
 	if !strings.Contains(text, "<!--") {
 		return parseInlineSegmentAt(text, source, baseOffset, ctx)
 	}

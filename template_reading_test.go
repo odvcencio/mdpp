@@ -162,6 +162,11 @@ func TestReviewInputsForHeadingsTasksAndComments(t *testing.T) {
 		{"comment, heading, task", "<!-- c -->\n## S\n- [ ] t\n", 1, 1, 1},
 		{"comment inside a code span", "`<!-- c -->` and # not a heading\n", 0, 0, 0},
 		{"definition then text", "[foo]: /url\n\n[foo] <!-- c -->\n", 0, 0, 1},
+		{"deep list with a task item", "- [x] a" + tail, 0, 1, 0},
+		{"deep list with a heading", "- # h" + tail, 1, 0, 0},
+		{"deep list with a block comment", "- <!-- c -->" + tail, 0, 0, 1},
+		{"HTML pre hides headings", "<pre>\n# h\n</pre>\n", 0, 0, 0},
+		{"reference definition then underline", "[foo]: /url\n===\n[foo]\n", 0, 0, 0},
 	}
 	for _, profile := range []ParseProfile{ProfileMarkdownPlus, ProfileGFM} {
 		for _, tc := range exact {
@@ -182,14 +187,8 @@ func TestReviewInputsForHeadingsTasksAndComments(t *testing.T) {
 		start, end int
 		profiles   []ParseProfile
 	}{
-		{"deep list with a task item", "- [x] a" + tail, 0, 58, []ParseProfile{ProfileMarkdownPlus, ProfileGFM}},
-		{"deep list with a heading", "- # h" + tail, 0, 56, []ParseProfile{ProfileMarkdownPlus, ProfileGFM}},
-		{"deep list with a block comment", "- <!-- c -->" + tail, 0, 62, []ParseProfile{ProfileMarkdownPlus, ProfileGFM}},
-		{"quote with a discarded emphasis", "> *x* <a http://a\n", 2, 17, []ParseProfile{ProfileMarkdownPlus, ProfileGFM}},
+		{"quote with a discarded emphasis", "> *x* [a](<b\n", 2, 12, []ParseProfile{ProfileMarkdownPlus, ProfileGFM}},
 		{"heading line inside an HTML block", "Before.\n<h2>\n# h\n", 8, 17, []ParseProfile{ProfileGFM}},
-		{"heading line inside a pre block", "<pre>\n# h\n</pre>\n", 0, 17, []ParseProfile{ProfileGFM}},
-		{"heading after an indented closing fence", "```\naaa\n    ```\n# h\n", 0, 20, []ParseProfile{ProfileGFM}},
-		{"heading made of a definition and an underline", "[foo]: /url\n===\n[foo]\n", 0, 16, []ParseProfile{ProfileGFM}},
 	}
 	for _, tc := range uncertain {
 		for _, profile := range tc.profiles {

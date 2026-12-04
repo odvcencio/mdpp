@@ -1,7 +1,6 @@
 package mdpp
 
 import (
-	"bytes"
 	"hash/fnv"
 	"sync"
 
@@ -25,7 +24,8 @@ type Parser struct {
 	prevTree *gotreesitter.Tree
 
 	// cache holds reusable AST subtrees keyed by (node type, content).
-	cache *parseCache
+	cache   *parseCache
+	options ParseOptions
 
 	// lastHits and lastMisses record the cache effectiveness of the most
 	// recent Parse / ParseIncremental call.
@@ -34,7 +34,19 @@ type Parser struct {
 
 // NewParser returns a fresh Parser with an empty cache and no retained tree.
 func NewParser() *Parser {
-	return &Parser{cache: newParseCache()}
+	return NewParserWithOptions(ParseOptions{})
+}
+
+// NewParserWithOptions creates a parser that uses one dialect and budget
+// configuration for all versions of a document.
+func NewParserWithOptions(options ParseOptions) *Parser {
+	p := &Parser{options: options}
+	// GFM resolves references during inline conversion, so a paragraph's
+	// bytes alone do not determine its AST. Reuse its concrete tree only.
+	if options.Profile != ProfileGFM {
+		p.cache = newParseCache()
+	}
+	return p
 }
 
 // LastStats returns (cacheHits, cacheMisses) recorded by the most recent
@@ -49,45 +61,11 @@ func (p *Parser) LastStats() (int, int) {
 func (p *Parser) Parse(source []byte) (*Document, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	// Release any prior tree.
 	if p.prevTree != nil {
 		p.prevTree.Release()
 		p.prevTree = nil
 	}
-	var doc *Document
-	var tree *gotreesitter.Tree
-	func() {
-		defer func() {
-			if r := recover(); r != nil {
-				src := normalizeLineEndings(append([]byte(nil), source...))
-				root := &Node{
-					Type:     NodeDocument,
-					Range:    sourceRange(src, 0, len(src)),
-					Children: []*Node{textNodeRange(string(src), sourceRange(src, 0, len(src)))},
-				}
-				doc = &Document{
-					Root:   root,
-					Source: src,
-					diagnostics: []Diagnostic{{
-						Code:     "MDPP-PARSE-000",
-						Severity: SeverityError,
-						Message:  "parser recovered from panic",
-						Range:    sourceRange(src, 0, len(src)),
-					}},
-				}
-				tree = nil
-			}
-		}()
-		ctx := &parseCtx{cache: p.cache}
-		doc, tree = parseDocumentRetainTreeCtx(source, nil, ctx)
-		doc, tree = finishBudgetedParse(doc, tree, source, ctx)
-		p.lastHits, p.lastMisses = ctx.stats()
-	}()
-	p.prevTree = tree
-	if doc != nil {
-		doc.sourceHadCR = bytes.IndexByte(source, '\r') >= 0
-	}
-	return doc, nil
+	return p.parseLocked(source, nil)
 }
 
 // ParseIncremental applies edit to the retained tree (if any) and runs an
@@ -96,48 +74,18 @@ func (p *Parser) Parse(source []byte) (*Document, error) {
 func (p *Parser) ParseIncremental(source []byte, edit gotreesitter.InputEdit) (*Document, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	var doc *Document
-	var tree *gotreesitter.Tree
-	prev := p.prevTree
-	p.prevTree = nil
-	func() {
-		defer func() {
-			if r := recover(); r != nil {
-				src := normalizeLineEndings(append([]byte(nil), source...))
-				root := &Node{
-					Type:     NodeDocument,
-					Range:    sourceRange(src, 0, len(src)),
-					Children: []*Node{textNodeRange(string(src), sourceRange(src, 0, len(src)))},
-				}
-				doc = &Document{
-					Root:   root,
-					Source: src,
-					diagnostics: []Diagnostic{{
-						Code:     "MDPP-PARSE-000",
-						Severity: SeverityError,
-						Message:  "parser recovered from panic",
-						Range:    sourceRange(src, 0, len(src)),
-					}},
-				}
-				if prev != nil {
-					prev.Release()
-					prev = nil
-				}
-				tree = nil
-			}
-		}()
-		if prev != nil {
-			prev.Edit(edit)
-		}
-		ctx := &parseCtx{cache: p.cache}
-		doc, tree = parseDocumentRetainTreeCtx(source, prev, ctx)
-		doc, tree = finishBudgetedParse(doc, tree, source, ctx)
-		p.lastHits, p.lastMisses = ctx.stats()
-	}()
-	p.prevTree = tree
-	if doc != nil {
-		doc.sourceHadCR = bytes.IndexByte(source, '\r') >= 0
+	return p.parseLocked(source, &edit)
+}
+
+func (p *Parser) parseLocked(source []byte, edit *gotreesitter.InputEdit) (*Document, error) {
+	state := &parseCtx{
+		cache:   p.cache,
+		budget:  newParseBudget(nil, len(source), p.options),
+		profile: p.options.Profile,
 	}
+	doc, tree := parseTopLevel(source, p.prevTree, edit, state, p.options)
+	p.prevTree = tree
+	p.lastHits, p.lastMisses = state.stats()
 	return doc, nil
 }
 
@@ -176,8 +124,9 @@ type parseCtx struct {
 	budget *parseBudget
 	// profile is the dialect this parse reads; it is the same for every
 	// nested parse that shares the context.
-	profile ParseProfile
-	cache   *parseCache
+	profile    ParseProfile
+	inlineRefs map[string]linkRefDef
+	cache      *parseCache
 	// suppressLooseRecovery prevents recursive loose-block reparsing when
 	// a recovery parse itself produces loose fallback text.
 	suppressLooseRecovery bool

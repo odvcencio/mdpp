@@ -10,12 +10,13 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"unicode"
 	"unicode/utf8"
 
 	gotreesitter "github.com/odvcencio/gotreesitter"
-	"github.com/odvcencio/gotreesitter/grammars"
+	"github.com/odvcencio/gotreesitter/grammars/markdown"
+	"github.com/odvcencio/gotreesitter/grammars/markdown_inline"
+	"golang.org/x/text/cases"
 )
 
 var (
@@ -34,41 +35,9 @@ type headingTextRepair struct {
 	offset int
 }
 
-// Cached languages, initialised once.
-var (
-	mdLangOnce   sync.Once
-	mdLang       *gotreesitter.Language
-	mdInlineOnce sync.Once
-	mdInlineLang *gotreesitter.Language
+func blockLang() *gotreesitter.Language { return markdown.Language() }
 
-	mdEntry       *grammars.LangEntry
-	mdInlineEntry *grammars.LangEntry
-)
-
-func blockLang() *gotreesitter.Language {
-	mdLangOnce.Do(func() {
-		// Use the precompiled embedded grammar rather than generating the
-		// LALR tables at runtime. grammargen.GenerateLanguage(MarkdownGrammar())
-		// allocates ~0.5GB and takes seconds on EVERY fresh process — a severe
-		// cost for short-lived CLI consumers (e.g. the hypha CLI, which parses
-		// markdown on every write path and was spinning toward OOM). The
-		// embedded grammars.MarkdownLanguage() is the same grammar without that
-		// cost, and mirrors inlineLang()'s already-embedded path.
-		lang := grammars.MarkdownLanguage()
-		grammars.AdaptScannerForLanguage("markdown", lang)
-		mdLang = lang
-		mdEntry = grammars.DetectLanguageByName("markdown")
-	})
-	return mdLang
-}
-
-func inlineLang() *gotreesitter.Language {
-	mdInlineOnce.Do(func() {
-		mdInlineLang = grammars.MarkdownInlineLanguage()
-		mdInlineEntry = grammars.DetectLanguageByName("markdown_inline")
-	})
-	return mdInlineLang
-}
+func inlineLang() *gotreesitter.Language { return markdown_inline.Language() }
 
 // Parse parses Markdown source into a Document AST.
 func Parse(source []byte) (doc *Document, err error) {
@@ -91,33 +60,49 @@ func ParseContext(ctx context.Context, source []byte) (*Document, error) {
 // ParseContextWithOptions parses Markdown source using both caller context and
 // the supplied parse budgets. Caller deadlines and cancellation take effect
 // before the default wall-clock deadline.
-func ParseContextWithOptions(ctx context.Context, source []byte, options ParseOptions) (doc *Document, err error) {
-	sourceHadCR := bytes.IndexByte(source, '\r') >= 0
+func ParseContextWithOptions(ctx context.Context, source []byte, options ParseOptions) (*Document, error) {
+	parseState := &parseCtx{budget: newParseBudget(ctx, len(source), options), profile: options.Profile}
+	doc, tree := parseTopLevel(source, nil, nil, parseState, options)
+	if tree != nil {
+		tree.Release()
+	}
+	return doc, nil
+}
+
+// parseTopLevel shares budget checks, dialect finalization, and panic recovery
+// between one-shot parsing and a retained Parser.
+func parseTopLevel(source []byte, prev *gotreesitter.Tree, edit *gotreesitter.InputEdit, state *parseCtx, options ParseOptions) (doc *Document, tree *gotreesitter.Tree) {
 	defer func() {
-		if r := recover(); r != nil {
+		if recover() != nil {
+			if tree != nil {
+				tree.Release()
+			}
+			tree = nil
 			doc = textFallbackDocument(source, Diagnostic{
 				Code:     "MDPP-PARSE-000",
 				Severity: SeverityError,
 				Message:  "parser recovered from panic",
 			})
-			err = nil
 		}
-		if doc != nil {
-			doc.sourceHadCR = sourceHadCR
-			doc.profile = options.Profile
+		if prev != nil {
+			prev.Release()
 		}
+		doc.sourceHadCR = bytes.IndexByte(source, '\r') >= 0
+		doc.parseOptions = options
 	}()
-	budget := newParseBudget(ctx, len(source), options)
-	parseCtx := &parseCtx{budget: budget, profile: options.Profile}
-	if !budget.reserveParserWork(len(source)) {
-		return budgetFallback(source, budget), nil
+	if !state.budget.reserveParserWork(len(source)) {
+		return budgetFallback(source, state.budget), nil
 	}
-	doc, tree := parseDocumentRetainTreeCtx(source, nil, parseCtx)
-	if tree != nil {
-		tree.Release()
+	if edit != nil && prev != nil {
+		prev.Edit(*edit)
 	}
-	doc, _ = finishBudgetedParse(doc, nil, source, parseCtx)
-	return doc, nil
+	oldTree := prev
+	prev = nil // parseDocumentRetainTreeCtx takes ownership of this handle.
+	doc, tree = parseDocumentRetainTreeCtx(source, oldTree, state)
+	if options.Profile == ProfileGFM && !options.DisableBareAutolinks && state.budget.check() {
+		linkGFMText(doc)
+	}
+	return finishBudgetedParse(doc, tree, source, state)
 }
 
 // MustParse parses Markdown source and panics only if Parse returns an error.
@@ -131,7 +116,8 @@ func MustParse(source []byte) *Document {
 
 // ParseWithTree parses source and also returns the underlying tree-sitter
 // Tree if the tree-sitter path was used. The returned *Tree is non-nil only
-// when the primary tree-sitter path (not a fallback) produced the document.
+// when the primary tree-sitter path produced the document in input
+// coordinates suitable for incremental edits.
 // Callers that receive a non-nil Tree must eventually call tree.Release()
 // (or feed it back into ParseIncremental, which takes ownership).
 func ParseWithTree(source []byte) (doc *Document, tree *gotreesitter.Tree, err error) {
@@ -281,6 +267,7 @@ func parseDocumentRetainTreeCtx(source []byte, prevTree *gotreesitter.Tree, ctx 
 	}
 	ctx.containerDepth++
 	defer func() { ctx.containerDepth-- }()
+	rawCoordinates := bytes.IndexByte(source, '\r') == -1
 	source = normalizeLineEndings(source)
 	// Every range in the result refers to this text (plus a final newline), not
 	// to the lowered copy that the grammar reads.
@@ -291,7 +278,8 @@ func parseDocumentRetainTreeCtx(source []byte, prevTree *gotreesitter.Tree, ctx 
 		// are inserted where the grammar reads better with them (see
 		// gfmLowerSource); the ranges are mapped back like the alert lowering.
 		source, inserts = gfmLowerSource(source)
-	} else if _, frontmatterEnd, ok := parseFrontmatter(source, nil); ok {
+	} else if block, err := ReadFrontmatter(source, 0); err == nil && block != nil && block.YAML.Start != block.YAML.End {
+		frontmatterEnd := block.Closing.End
 		body, bodyInserts := lowerMarkdownPlusSource(source[frontmatterEnd:])
 		if len(bodyInserts) > 0 {
 			preserved := append([]byte(nil), source[:frontmatterEnd]...)
@@ -314,7 +302,7 @@ func parseDocumentRetainTreeCtx(source []byte, prevTree *gotreesitter.Tree, ctx 
 	// the context, whichever path built the document: the grammar, the fast
 	// block path, the quote, list, HTML and container readers.
 	mark := ctx.mark()
-	doc, tree := parseLoweredDocumentCtx(source, prevTree, ctx)
+	doc, tree := parseLoweredDocumentCtx(source, prevTree, ctx, rawCoordinates && len(inserts) == 0)
 	ctx.collect(doc, source, mark)
 	if len(inserts) > 0 {
 		remapLoweredRanges(doc, inserts, original)
@@ -324,7 +312,7 @@ func parseDocumentRetainTreeCtx(source []byte, prevTree *gotreesitter.Tree, ctx 
 
 // parseLoweredDocumentCtx parses source after the alert lowering and the final
 // newline. Ranges in the result refer to source.
-func parseLoweredDocumentCtx(source []byte, prevTree *gotreesitter.Tree, ctx *parseCtx) (*Document, *gotreesitter.Tree) {
+func parseLoweredDocumentCtx(source []byte, prevTree *gotreesitter.Tree, ctx *parseCtx, rawCoordinates bool) (*Document, *gotreesitter.Tree) {
 	unregisterPositions := registerSourcePositions(source)
 	defer unregisterPositions()
 
@@ -334,6 +322,15 @@ func parseLoweredDocumentCtx(source []byte, prevTree *gotreesitter.Tree, ctx *pa
 			prevTree = nil
 		}
 	}
+
+	var tree *gotreesitter.Tree
+	transferred := false
+	defer func() {
+		releasePrev()
+		if tree != nil && !transferred {
+			tree.Release()
+		}
+	}()
 
 	// Top-level-only: seed the seen set so we can prune stale entries at
 	// the end of the root parse without clobbering inner recursive parses.
@@ -380,16 +377,6 @@ func parseLoweredDocumentCtx(source []byte, prevTree *gotreesitter.Tree, ctx *pa
 		return doc, nil
 	}
 
-	// tree-sitter-markdown caps list nesting at 4 levels and emits an ERROR
-	// wrapping the whole document beyond that. Detect pure-list documents
-	// with deeper nesting and reconstruct the tree from indent levels.
-	if doc := parseDeepNestedListDocument(source, ctx); doc != nil {
-		releasePrev()
-		if topLevel && ctx != nil {
-			ctx.cache.pruneNotIn(ctx.seen)
-		}
-		return doc, nil
-	}
 	if doc := parseSimpleBlockquoteDocument(source, ctx); doc != nil {
 		releasePrev()
 		if topLevel && ctx != nil {
@@ -420,7 +407,19 @@ func parseLoweredDocumentCtx(source []byte, prevTree *gotreesitter.Tree, ctx *pa
 			return doc, nil
 		}
 	}
-	parseSource, headingRepairs := protectSlowATXHeadingPunctuation(source)
+	parseSource := source
+	var htmlBlocks []gfmHTMLBlock
+	if ctx.gfm() {
+		parseSource = protectGFMFenceContent(parseSource)
+		parseSource, htmlBlocks = protectGFMRawTextBlocks(parseSource)
+	}
+	parseSource, headingRepairs := protectSlowATXHeadingPunctuation(parseSource, htmlBlocks)
+	// Caller edits use original source positions and text. A transformed
+	// grammar input cannot safely reuse that edit or be retained for another.
+	reusable := rawCoordinates && bytes.Equal(parseSource, source)
+	if !reusable {
+		releasePrev()
+	}
 
 	lang := blockLang()
 	if lang == nil {
@@ -428,34 +427,30 @@ func parseLoweredDocumentCtx(source []byte, prevTree *gotreesitter.Tree, ctx *pa
 		return noTreeDocument(source), nil
 	}
 
-	var tree *gotreesitter.Tree
 	var err error
 	if prevTree != nil {
-		tree, err = parseIncrementalFromTreeWithBudget(lang, mdEntry, parseSource, prevTree, ctx.budget)
-		if err != nil || tree == nil {
-			// Incremental parse failed; fall back to full parse.
+		tree, err = parseIncrementalFromTreeWithBudget(lang, nil, parseSource, prevTree, ctx.budget)
+		if err != nil || tree == nil || tree.ParseStoppedEarly() {
+			// Retry a stopped incremental parse with a fresh parser under the
+			// same document budget. A distinct partial result still owns an arena.
+			if tree != nil {
+				tree.Release()
+				tree = nil
+			}
 			releasePrev()
-			tree, err = parsePooledWithBudget(lang, mdEntry, parseSource, ctx.budget, 0)
-		} else if tree != prevTree {
-			// prevTree was consumed and a new tree was produced; release the old.
-			prevTree.Release()
-			prevTree = nil
+			tree, err = parsePooledWithBudget(lang, nil, parseSource, ctx.budget, 0)
 		} else {
-			// Parser returned the prevTree unchanged; don't double-release.
-			prevTree = nil
+			// gotreesitter retains a new handle when it returns the same tree.
+			releasePrev()
 		}
 	} else {
-		tree, err = parsePooledWithBudget(lang, mdEntry, parseSource, ctx.budget, 0)
+		tree, err = parsePooledWithBudget(lang, nil, parseSource, ctx.budget, 0)
 	}
 	if tree != nil {
 		ctx.budget.noteTreeStop(tree)
 	}
 	ctx.budget.check()
 	if ctx.budget.hit != "" {
-		releasePrev()
-		if tree != nil {
-			tree.Release()
-		}
 		if topLevel {
 			ctx.cache.pruneNotIn(ctx.seen)
 		}
@@ -466,13 +461,24 @@ func parseLoweredDocumentCtx(source []byte, prevTree *gotreesitter.Tree, ctx *pa
 	}
 
 	bt := gotreesitter.Bind(tree)
+	refs := collectLinkRefDefs(bt, bt.RootNode(), ctx.gfm(), ctx.budget)
+	if !ctx.budget.check() {
+		if topLevel {
+			ctx.cache.pruneNotIn(ctx.seen)
+		}
+		return budgetFallback(source, ctx.budget), nil
+	}
+	if ctx.gfm() && ctx.inlineRefs == nil {
+		ctx.inlineRefs = refs
+		defer func() { ctx.inlineRefs = nil }()
+	}
 	root := convertBlockCtx(bt, bt.RootNode(), source, ctx)
 	if root == nil {
 		root = &Node{Type: NodeDocument, Range: sourceRange(source, 0, len(source))}
 	}
 	repairProtectedHeadings(root, headingRepairs, source, ctx)
 	doc := &Document{Root: root, Source: source}
-	doc.linkRefDefs = collectLinkRefDefs(bt, bt.RootNode(), ctx.gfm())
+	doc.linkRefDefs = refs
 	doc.extractFrontmatterCtx(ctx)
 	postProcess(doc, ctx)
 	if ctx.gfm() {
@@ -482,6 +488,10 @@ func parseLoweredDocumentCtx(source []byte, prevTree *gotreesitter.Tree, ctx *pa
 	if topLevel && ctx != nil {
 		ctx.cache.pruneNotIn(ctx.seen)
 	}
+	if !reusable {
+		return doc, nil
+	}
+	transferred = true
 	return doc, tree
 }
 
@@ -500,11 +510,13 @@ func parseOnlyReferenceDefinitions(source []byte, ctx *parseCtx) *Document {
 		return nil
 	}
 	parseSource := append(append([]byte(nil), source...), '\n')
-	tree, err := parsePooled(blockLang(), mdEntry, parseSource)
-	if err != nil || tree == nil {
+	tree, err := parsePooled(blockLang(), nil, parseSource)
+	if tree != nil {
+		defer tree.Release()
+	}
+	if err != nil || tree == nil || tree.ParseStoppedEarly() {
 		return nil
 	}
-	defer tree.Release()
 	bt := gotreesitter.Bind(tree)
 	root := convertBlockCtx(bt, bt.RootNode(), parseSource, nil)
 	if root == nil {
@@ -529,7 +541,7 @@ func parseOnlyReferenceDefinitions(source []byte, ctx *parseCtx) *Document {
 		def.Range = sourceRange(source, def.Range.StartByte, def.Range.EndByte)
 	}
 	root.Range = sourceRange(source, 0, len(source))
-	doc := &Document{Root: root, Source: source, linkRefDefs: collectLinkRefDefs(bt, bt.RootNode(), ctx.gfm())}
+	doc := &Document{Root: root, Source: source, linkRefDefs: collectLinkRefDefs(bt, bt.RootNode(), ctx.gfm(), ctx.budget)}
 	doc.extractFrontmatterCtx(ctx)
 	postProcess(doc, ctx)
 	return doc
@@ -547,11 +559,14 @@ func allSourceWhitespace(source []byte) bool {
 // collectLinkRefDefs walks the tree-sitter AST gathering every
 // link_reference_definition that is not a footnote definition. Keys are
 // lowercased, whitespace-normalized labels per CommonMark.
-func collectLinkRefDefs(bt *gotreesitter.BoundTree, root *gotreesitter.Node, gfm bool) map[string]linkRefDef {
+func collectLinkRefDefs(bt *gotreesitter.BoundTree, root *gotreesitter.Node, gfm bool, budget *parseBudget) map[string]linkRefDef {
 	out := make(map[string]linkRefDef)
+	if !bytes.Contains(bt.Source(), []byte("]:")) {
+		return out
+	}
 	var walk func(n *gotreesitter.Node)
 	walk = func(n *gotreesitter.Node) {
-		if n == nil {
+		if n == nil || !budget.check() {
 			return
 		}
 		if bt.NodeType(n) == "link_reference_definition" {
@@ -576,7 +591,7 @@ func collectLinkRefDefs(bt *gotreesitter.BoundTree, root *gotreesitter.Node, gfm
 			if !gfm && footnoteDefinitionLabelRe.MatchString(label) {
 				return
 			}
-			label = normalizeLinkLabel(label)
+			label = NormalizeLinkLabel(label)
 			if label != "" {
 				if _, exists := out[label]; !exists {
 					out[label] = linkRefDef{href: unescapeLinkDestination(strings.TrimSuffix(strings.TrimPrefix(dest, "<"), ">")), title: title}
@@ -584,23 +599,24 @@ func collectLinkRefDefs(bt *gotreesitter.BoundTree, root *gotreesitter.Node, gfm
 			}
 			return
 		}
-		for i := 0; i < n.ChildCount(); i++ {
-			walk(n.Child(i))
+		for _, child := range n.Children() {
+			walk(child)
 		}
 	}
 	walk(root)
 	return out
 }
 
-// normalizeLinkLabel lower-cases the label and collapses whitespace,
-// matching CommonMark's link label matching rules. Input may include
-// surrounding brackets ("[Foo]" or "Foo") — both are handled.
-func normalizeLinkLabel(s string) string {
+var linkLabelFold = cases.Fold()
+
+// NormalizeLinkLabel folds Unicode case and collapses whitespace for a
+// Markdown reference label. Optional outer brackets are accepted.
+func NormalizeLinkLabel(s string) string {
 	s = strings.TrimSpace(s)
-	s = strings.TrimPrefix(s, "[")
-	s = strings.TrimSuffix(s, "]")
-	s = strings.ToLower(s)
-	return strings.Join(strings.Fields(s), " ")
+	if len(s) >= 2 && s[0] == '[' && s[len(s)-1] == ']' && !isEscapedByte(s, len(s)-1) {
+		s = s[1 : len(s)-1]
+	}
+	return strings.Join(strings.Fields(linkLabelFold.String(s)), " ")
 }
 
 func unescapeLinkDestination(destination string) string {
@@ -1710,7 +1726,9 @@ func fastHeadingNode(source []byte, line sourceLine, ctx *parseCtx) *Node {
 		Attrs: map[string]string{"level": levelStr(fastHeadingLevel(line.text))},
 		Range: sourceRange(source, line.start, line.next),
 	}
-	heading.Children = parseInlineAt(line.text[textStart:textEnd], source, line.start+textStart, ctx)
+	if textStart < textEnd {
+		heading.Children = parseInlineAt(line.text[textStart:textEnd], source, line.start+textStart, ctx)
+	}
 	return heading
 }
 
@@ -2237,6 +2255,13 @@ func parseContainerChildrenCtx(source []byte, lines []sourceLine, from int, to i
 		}
 		found = true
 		children = appendParsedChunkCtx(children, &diagnostics, source[cursor:line.start], source, cursor, ctx)
+		if info.badAttributes {
+			diagnostics = append(diagnostics, Diagnostic{
+				Code: DiagDirectiveAttributes, Severity: SeverityWarning,
+				Message: "invalid directive attributes",
+				Range:   sourceRange(source, line.start, line.next),
+			})
+		}
 
 		closeIndex := -1
 		depth := 1
@@ -2262,7 +2287,7 @@ func parseContainerChildrenCtx(source []byte, lines []sourceLine, from int, to i
 				}
 				continue
 			}
-			if nested, ok := parseContainerOpenLine(bodyLine.text); ok && nested.fenceLen == info.fenceLen {
+			if fenceLen, name, _ := splitContainerOpenLine(bodyLine.text); name != "" && fenceLen == info.fenceLen {
 				depth++
 			}
 		}
@@ -2479,39 +2504,40 @@ func shiftNodeRanges(root *Node, source []byte, offset int) {
 }
 
 type containerOpenInfo struct {
-	fenceLen int
-	attrs    map[string]string
+	fenceLen      int
+	attrs         map[string]string
+	badAttributes bool
 }
 
 func parseContainerOpenLine(line string) (containerOpenInfo, bool) {
+	fenceLen, name, infoStart := splitContainerOpenLine(line)
+	if name == "" {
+		return containerOpenInfo{}, false
+	}
+	raw := strings.TrimSpace(line[infoStart:])
+	attrs := map[string]string{"name": name, "raw": raw}
+	valid := parseContainerInfoAttrs(attrs, raw)
+	return containerOpenInfo{fenceLen: fenceLen, attrs: attrs, badAttributes: !valid}, true
+}
+
+func splitContainerOpenLine(line string) (fenceLen int, name string, infoStart int) {
 	if !strings.HasPrefix(line, ":::") {
-		return containerOpenInfo{}, false
+		return 0, "", 0
 	}
-	i := 0
-	for i < len(line) && line[i] == ':' {
-		i++
+	for fenceLen < len(line) && line[fenceLen] == ':' {
+		fenceLen++
 	}
-	rest := strings.TrimSpace(line[i:])
-	if rest == "" || strings.HasPrefix(rest, ":") {
-		return containerOpenInfo{}, false
-	}
+	rest := strings.TrimLeftFunc(line[fenceLen:], unicode.IsSpace)
 	nameEnd := 0
 	for nameEnd < len(rest) {
 		c := rest[nameEnd]
-		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (nameEnd > 0 && ((c >= '0' && c <= '9') || c == '_' || c == '-')) {
+		if (c|0x20 >= 'a' && c|0x20 <= 'z') || (nameEnd > 0 && ((c >= '0' && c <= '9') || c == '_' || c == '-')) {
 			nameEnd++
 			continue
 		}
 		break
 	}
-	if nameEnd == 0 {
-		return containerOpenInfo{}, false
-	}
-	name := strings.ToLower(rest[:nameEnd])
-	raw := strings.TrimSpace(rest[nameEnd:])
-	attrs := map[string]string{"name": name, "raw": raw}
-	parseContainerInfoAttrs(attrs, raw)
-	return containerOpenInfo{fenceLen: i, attrs: attrs}, true
+	return fenceLen, strings.ToLower(rest[:nameEnd]), len(line) - len(rest) + nameEnd
 }
 
 func isContainerCloseLine(line string, fenceLen int) bool {
@@ -2526,66 +2552,58 @@ func isContainerCloseLine(line string, fenceLen int) bool {
 	return true
 }
 
-func parseContainerInfoAttrs(attrs map[string]string, raw string) {
+func parseContainerInfoAttrs(attrs map[string]string, raw string) bool {
 	rest := strings.TrimSpace(raw)
-	if rest == "" {
-		return
-	}
 	if strings.HasPrefix(rest, "\"") {
-		if end := strings.Index(rest[1:], "\""); end >= 0 {
-			quoted := rest[:end+2]
-			if title, err := strconv.Unquote(quoted); err == nil {
-				attrs["title"] = title
-			} else {
-				attrs["title"] = rest[1 : end+1]
+		if end := directiveQuoteEnd(rest, 0); end > 0 {
+			title, err := strconv.Unquote(rest[:end])
+			if err != nil {
+				title = rest[1 : end-1]
 			}
-			rest = strings.TrimSpace(rest[end+2:])
+			attrs["title"] = title
+			rest = strings.TrimSpace(rest[end:])
 		}
 	}
-	if start := strings.Index(rest, "{"); start >= 0 {
-		if end := strings.LastIndex(rest, "}"); end > start {
-			if title := strings.TrimSpace(rest[:start]); title != "" && attrs["title"] == "" {
-				attrs["title"] = strings.Trim(title, `"`)
-			}
-			parseContainerAttrGroup(attrs, rest[start+1:end])
-			return
-		}
-	}
+	group, closed := directiveGroupSpan(rest)
 	if attrs["title"] == "" {
-		attrs["title"] = strings.Trim(rest, `"`)
-	}
-}
-
-func parseContainerAttrGroup(attrs map[string]string, group string) {
-	var classes []string
-	extra := map[string]string{}
-	for _, field := range strings.Fields(group) {
-		switch {
-		case strings.HasPrefix(field, "#") && len(field) > 1:
-			attrs["id"] = strings.TrimPrefix(field, "#")
-		case strings.HasPrefix(field, ".") && len(field) > 1:
-			classes = append(classes, strings.TrimPrefix(field, "."))
-		case strings.Contains(field, "="):
-			key, value, _ := strings.Cut(field, "=")
-			key = strings.TrimSpace(key)
-			value = strings.Trim(strings.TrimSpace(value), `"`)
-			if key != "" {
-				extra[key] = value
-			}
+		title := rest
+		if group.End != 0 {
+			title = rest[:group.Start]
+		}
+		if title := strings.Trim(strings.TrimSpace(title), `"`); title != "" {
+			attrs["title"] = title
 		}
 	}
-	if len(classes) > 0 {
+	if !closed {
+		return group.End == 0
+	}
+	entries, valid := readDirectiveAttributes(rest[group.Start:group.End])
+	if !valid {
+		return false
+	}
+	var classes []string
+	extra := make(map[string]string)
+	for _, attr := range entries {
+		switch attr.kind {
+		case "identifier":
+			attrs["id"] = attr.value
+		case "class":
+			classes = append(classes, attr.value)
+		case "attribute":
+			extra[attr.key] = attr.value
+		}
+	}
+	if len(classes) != 0 {
 		attrs["class"] = strings.Join(classes, " ")
 	}
-	if len(extra) > 0 {
-		data, err := json.Marshal(extra)
-		if err == nil {
-			attrs["attrs"] = string(data)
-		}
+	if len(extra) != 0 {
+		data, _ := json.Marshal(extra)
+		attrs["attrs"] = string(data)
 	}
+	return true
 }
 
-func protectSlowATXHeadingPunctuation(source []byte) ([]byte, []headingTextRepair) {
+func protectSlowATXHeadingPunctuation(source []byte, htmlBlocks []gfmHTMLBlock) ([]byte, []headingTextRepair) {
 	var protected []byte
 	var repairs []headingTextRepair
 	inFence := false
@@ -2596,6 +2614,14 @@ func protectSlowATXHeadingPunctuation(source []byte) ([]byte, []headingTextRepai
 		end := start
 		for end < len(source) && source[end] != '\n' {
 			end++
+		}
+		for len(htmlBlocks) > 0 && htmlBlocks[0].end <= start {
+			htmlBlocks = htmlBlocks[1:]
+		}
+		if len(htmlBlocks) > 0 && htmlBlocks[0].start <= start {
+			previousLineCanBeSetextHeading = false
+			start = end + 1
+			continue
 		}
 		line := source[start:end]
 		trimmed := strings.TrimSpace(string(line))
@@ -2778,201 +2804,6 @@ func stripIndentColumns(line string, columns int) (string, bool) {
 		}
 	}
 	return "", false
-}
-
-// parseDeepNestedListDocument handles pure-list documents whose nesting
-// depth exceeds tree-sitter-markdown's supported limit (4 levels). When
-// every non-blank source line is a list item and at least one item is at
-// depth 5 or deeper, rebuild the list tree from indentation levels.
-func parseDeepNestedListDocument(source []byte, ctx *parseCtx) *Document {
-	if !ctx.shortcut("parseDeepNestedListDocument") {
-		return nil
-	}
-	text := strings.TrimRight(string(source), "\n")
-	if text == "" {
-		return nil
-	}
-	type listLine struct {
-		level  int
-		marker byte
-		text   string
-		start  int // byte offset of the marker
-		next   int // byte offset after the line end
-	}
-	lines := strings.Split(text, "\n")
-	items := make([]listLine, 0, len(lines))
-	maxLevel := 0
-	hasBlockItem := false
-	lineStart := 0
-	for _, line := range lines {
-		thisStart := lineStart
-		lineStart += len(line) + 1
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		level := 0
-		rest := line
-		for strings.HasPrefix(rest, "  ") {
-			level++
-			rest = rest[2:]
-		}
-		// Reject if the "level" prefix mixed with other whitespace or a non-list line.
-		if len(rest) < 2 {
-			return nil
-		}
-		marker := rest[0]
-		if marker != '-' && marker != '*' && marker != '+' {
-			return nil
-		}
-		if rest[1] != ' ' {
-			return nil
-		}
-		if !deepListTextIsInline(rest[2:]) {
-			// The item may hold a block (a task marker, heading, quote, HTML,
-			// fence, nested list, reference definition, ...). This builder
-			// reads item text as inline text only, and the grammar cannot read
-			// a list nested this deep, so the whole list is reported as
-			// unrecognized below.
-			hasBlockItem = true
-		}
-		items = append(items, listLine{level: level, marker: marker, text: rest[2:], start: thisStart + 2*level, next: min(thisStart+len(line)+1, len(source))})
-		if level > maxLevel {
-			maxLevel = level
-		}
-	}
-	if len(items) == 0 || maxLevel < 5 {
-		// Let tree-sitter handle everything else it's equipped to handle.
-		return nil
-	}
-	if hasBlockItem {
-		return deepListUncertainDocument(source)
-	}
-
-	// Build nested list tree using a stack keyed by indent level.
-	type listFrame struct {
-		level int
-		list  *Node
-		last  *Node // last list item at this level
-	}
-	rootList := &Node{Type: NodeList, Attrs: map[string]string{}, Range: sourceRange(source, 0, len(source))}
-	stack := []listFrame{{level: -1, list: rootList}}
-	for _, it := range items {
-		// Pop frames deeper than current level.
-		for len(stack) > 1 && stack[len(stack)-1].level >= it.level {
-			stack = stack[:len(stack)-1]
-		}
-		target := stack[len(stack)-1]
-		// If current level is strictly deeper than the parent's, nest a
-		// new list under the parent's last item.
-		for target.level < it.level-1 {
-			// Fill intermediate levels with a pass-through item.
-			panic("unreachable: items are validated to have level <= top stack level + 1")
-		}
-		if target.level < it.level {
-			if target.last == nil {
-				// No parent item to nest under — treat as root list.
-				target = stack[0]
-			} else {
-				sub := &Node{Type: NodeList, Attrs: map[string]string{}}
-				target.last.Children = append(target.last.Children, sub)
-				target = listFrame{level: it.level - 1, list: sub}
-			}
-		}
-		contentStart := it.start + 2
-		para := &Node{Type: NodeParagraph, Range: sourceRange(source, contentStart, it.next), Children: parseInlineAt(it.text, source, contentStart, ctx)}
-		item := &Node{Type: NodeListItem, Range: sourceRange(source, it.start, it.next), Children: []*Node{para}}
-		target.list.Children = append(target.list.Children, item)
-		if target.level == it.level-1 || target.list == rootList {
-			stack = append(stack, listFrame{level: it.level, list: target.list, last: item})
-		} else {
-			stack[len(stack)-1].last = item
-		}
-	}
-	fitNestedListRanges(rootList, source)
-	doc := &Document{Root: &Node{Type: NodeDocument, Children: []*Node{rootList}, Range: sourceRange(source, 0, len(source))}, Source: source}
-	postProcess(doc, ctx)
-	return doc
-}
-
-// deepListUncertainDocument is the reading of a deep list that the builder
-// cannot make: the source as one paragraph of text, with a diagnostic over
-// the whole list. A tool that reads the diagnostics knows that no heading,
-// task item or comment was read in that range.
-func deepListUncertainDocument(source []byte) *Document {
-	r := sourceRange(source, 0, len(source))
-	return &Document{
-		Root:   &Node{Type: NodeDocument, Range: r, Children: []*Node{{Type: NodeParagraph, Literal: string(source), Range: r}}},
-		Source: source,
-		diagnostics: []Diagnostic{{
-			Code:     "MDPP-PARSE-006",
-			Severity: SeverityWarning,
-			Message:  "list nested more than four levels holds block syntax that cannot be read; preserved source as text",
-			Range:    r,
-		}},
-	}
-}
-
-// deepListTextIsInline reports whether the text after a list marker can only
-// be a paragraph of inline text. It is false when the text could start a block
-// of any kind: a task marker or link label ("["), a heading ("#"), a quote
-// (">"), HTML ("<"), a fence (backticks or "~"), a table row ("|"), a math or
-// directive line ("$", ":"), a nested list marker or thematic break, indented
-// code, or an empty item.
-func deepListTextIsInline(text string) bool {
-	if text == "" {
-		return false
-	}
-	switch text[0] {
-	case '[', '#', '>', '<', '`', '~', '|', '$', ':', ' ', '\t':
-		return false
-	case '-', '*', '_', '+':
-		// A list marker, a thematic break ("***", "- - -") or text such as
-		// "*emphasis*": only a marker or break is a block.
-		if len(text) == 1 || text[1] == ' ' || text[1] == '\t' {
-			return false
-		}
-		run := 0
-		for i := 0; i < len(text); i++ {
-			if text[i] == text[0] {
-				run++
-			} else if text[i] != ' ' && text[i] != '\t' {
-				run = 0
-				break
-			}
-		}
-		return run < 3
-	}
-	if text[0] >= '0' && text[0] <= '9' {
-		i := 0
-		for i < len(text) && text[i] >= '0' && text[i] <= '9' {
-			i++
-		}
-		if i < len(text) && (text[i] == '.' || text[i] == ')') && (i+1 == len(text) || text[i+1] == ' ' || text[i+1] == '\t') {
-			return false
-		}
-	}
-	return true
-}
-
-// fitNestedListRanges gives each list the span of its items and grows each
-// item to cover the lists nested in it.
-func fitNestedListRanges(n *Node, source []byte) {
-	for _, c := range n.Children {
-		fitNestedListRanges(c, source)
-	}
-	switch n.Type {
-	case NodeListItem:
-		for _, c := range n.Children {
-			if c.Type == NodeList && c.Range.EndByte > n.Range.EndByte {
-				n.Range = sourceRange(source, n.Range.StartByte, c.Range.EndByte)
-			}
-		}
-	case NodeList:
-		if len(n.Children) > 0 {
-			first, last := n.Children[0], n.Children[len(n.Children)-1]
-			n.Range = sourceRange(source, first.Range.StartByte, last.Range.EndByte)
-		}
-	}
 }
 
 // normalizeLineEndings converts CRLF and lone CR to LF so downstream
@@ -3218,12 +3049,18 @@ func clearNodeRanges(root *Node) {
 	})
 }
 
-func convertCodeBlock(bt *gotreesitter.BoundTree, n *gotreesitter.Node, typ string, ctx *parseCtx) *Node {
+func convertCodeBlock(bt *gotreesitter.BoundTree, n *gotreesitter.Node, typ string, source []byte, ctx *parseCtx) *Node {
 	cb := newNodeFromTree(NodeCodeBlock, n)
 	cb.Attrs = make(map[string]string)
+	openColumn := 0
 	for i := 0; i < n.ChildCount(); i++ {
 		child := n.Child(i)
 		switch bt.NodeType(child) {
+		case "fenced_code_block_delimiter":
+			if i == 0 {
+				indent, _ := leadingColumns(bt.NodeText(child))
+				openColumn = int(child.StartPoint().Column) + indent
+			}
 		case "info_string":
 			// gosx-slides (Track D): lift a `{…}` highlight block out of the
 			// full info string into Attrs["highlights"], e.g. `go {1-3|5}`
@@ -3239,15 +3076,36 @@ func convertCodeBlock(bt *gotreesitter.BoundTree, n *gotreesitter.Node, typ stri
 			}
 		case "code_fence_content":
 			cb.Literal = bt.NodeText(child)
+			if ctx.gfm() {
+				cb.Literal = codeLiteralWithoutContinuation(bt, child, source)
+			}
 		}
 	}
 	if typ == "indented_code_block" {
-		cb.Literal = stripIndentedCodeBlock(bt.NodeText(n))
+		if ctx.gfm() {
+			cb.Literal = gfmIndentedCode(bt, n, source)
+		} else {
+			cb.Literal = stripIndentedCodeBlock(bt.NodeText(n))
+		}
 	}
 	if ctx.gfm() {
+		if typ == "fenced_code_block" && openColumn > 0 && openColumn <= 3 && isTopLevelCode(bt, n) {
+			cb.Literal = dedentFencedCode(cb.Literal, openColumn)
+		}
 		return cb // a diagram fence is a code block in GFM
 	}
 	return codeBlockToDiagram(cb)
+}
+
+func isTopLevelCode(bt *gotreesitter.BoundTree, n *gotreesitter.Node) bool {
+	for parent := n.Parent(); parent != nil; parent = parent.Parent() {
+		switch bt.NodeType(parent) {
+		case "section", "document":
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // fenceHighlightRe captures the inner content of the first `{…}` block in a
@@ -3302,6 +3160,8 @@ func stripIndentedCodeBlock(text string) string {
 			lines[i] = line[4:]
 		case strings.HasPrefix(line, "\t"):
 			lines[i] = line[1:]
+		case strings.Trim(line, " \t") == "":
+			lines[i] = ""
 		}
 	}
 	out := strings.Join(lines, "\n")
@@ -3342,7 +3202,7 @@ func atxHeadingTextRange(line []byte) (int, int, bool) {
 	textStart := i
 	textEnd := trimRightSpaceBytes(line, textStart, lineEnd)
 	if textStart >= textEnd {
-		return 0, 0, false
+		return textStart, textStart, true
 	}
 
 	j := textEnd - 1
@@ -3352,8 +3212,8 @@ func atxHeadingTextRange(line []byte) (int, int, bool) {
 	if j >= textStart && j < textEnd-1 && (line[j] == ' ' || line[j] == '\t') {
 		textEnd = trimRightSpaceBytes(line, textStart, j+1)
 	}
-	if textStart >= textEnd {
-		return 0, 0, false
+	if j < textStart {
+		return textStart, textStart, true
 	}
 	return textStart, textEnd, true
 }
@@ -3928,7 +3788,7 @@ func convertBlockCtx(bt *gotreesitter.BoundTree, n *gotreesitter.Node, source []
 		return para
 
 	case "fenced_code_block", "indented_code_block":
-		return convertCodeBlock(bt, n, typ, ctx)
+		return convertCodeBlock(bt, n, typ, source, ctx)
 
 	case "block_quote":
 		bq := newNodeFromTree(NodeBlockquote, n)
@@ -3972,8 +3832,27 @@ func convertBlockCtx(bt *gotreesitter.BoundTree, n *gotreesitter.Node, source []
 		return convertTableCtx(bt, n, source, ctx)
 
 	case "html_block":
+		raw := bt.NodeText(n)
+		if ctx.gfm() {
+			raw = string(source[n.StartByte():n.EndByte()])
+		}
+		if !ctx.gfm() {
+			// Markdown++ treats a standalone self-closing inline tag as a
+			// paragraph. Keep that distinction when the block grammar
+			// classifies the tag as a type 7 HTML block.
+			line := strings.TrimRight(raw, "\n")
+			tag := strings.Trim(line, " \t")
+			if !strings.ContainsRune(line, '\n') && htmlBlockStart(line, true, false) == "" &&
+				htmlInlineSelfClosingRe.MatchString(tag) {
+				start := int(n.StartByte()) + strings.Index(line, tag)
+				child := newNode(NodeHTMLInline)
+				child.Literal = tag
+				child.Range = sourceRange(source, start, start+len(tag))
+				return newNodeFromTree(NodeParagraph, n, child)
+			}
+		}
 		block := newNodeFromTree(NodeHTMLBlock, n)
-		block.Literal = bt.NodeText(n)
+		block.Literal = raw
 		return block
 
 	case "link_reference_definition":
@@ -4024,7 +3903,7 @@ func convertBlockCtx(bt *gotreesitter.BoundTree, n *gotreesitter.Node, source []
 		// them without rescanning raw source text.
 		def := newNodeFromTree(NodeLinkReferenceDefinition, n)
 		def.Attrs = map[string]string{
-			"label": normalizeLinkLabel(label),
+			"label": NormalizeLinkLabel(label),
 			"href":  dest,
 		}
 		if title != "" {
@@ -4440,30 +4319,10 @@ func parseInlineSimpleAt(text string, source []byte, baseOffset int, gfm bool) (
 			if !backticksIndexed {
 				backticksIndexed = true
 				if strings.Count(text[i:], "`") > 2 {
-					nextBacktick = make(map[int]int)
-					nextByLength := make(map[int]int)
-					for j := len(text) - 1; j >= 0; {
-						if text[j] != '`' {
-							j--
-							continue
-						}
-						end := j + 1
-						for j >= 0 && text[j] == '`' {
-							j--
-						}
-						start := j + 1
-						length := end - start
-						if next, ok := nextByLength[length]; ok {
-							nextBacktick[start] = next
-						}
-						nextByLength[length] = start
-					}
+					nextBacktick = indexBacktickClosers(text)
 				}
 			}
-			runEnd := i + 1
-			for runEnd < len(text) && text[runEnd] == '`' {
-				runEnd++
-			}
+			runEnd := backtickRunEnd(text, i)
 			end, matched := nextBacktick[i]
 			if nextBacktick == nil && runEnd == i+1 {
 				if offset := strings.IndexByte(text[runEnd:], '`'); offset >= 0 {
@@ -4589,6 +4448,38 @@ func parseInlineSimpleAt(text string, source []byte, baseOffset int, gfm bool) (
 		}
 	}
 	return nodes, true
+}
+
+// indexBacktickClosers finds the next run of equal length for each
+// backtick delimiter. A caller consumes the span before scanning again.
+func indexBacktickClosers(text string) map[int]int {
+	closers := make(map[int]int)
+	nextByLength := make(map[int]int)
+	for i := len(text) - 1; i >= 0; {
+		if text[i] != '`' {
+			i--
+			continue
+		}
+		end := i + 1
+		for i >= 0 && text[i] == '`' {
+			i--
+		}
+		start := i + 1
+		length := end - start
+		if next, ok := nextByLength[length]; ok {
+			closers[start] = next
+		}
+		nextByLength[length] = start
+	}
+	return closers
+}
+
+func backtickRunEnd(text string, start int) int {
+	end := start + 1
+	for end < len(text) && text[end] == '`' {
+		end++
+	}
+	return end
 }
 
 func isSimpleInlineSpecial(b byte) bool {
@@ -5335,8 +5226,10 @@ func convertBlockChildrenCtx(bt *gotreesitter.BoundTree, n *gotreesitter.Node, s
 	}
 	cursor := nodeStart
 
-	for i := 0; i < n.ChildCount(); i++ {
-		child := n.Child(i)
+	for _, child := range n.Children() {
+		if ctx != nil && !ctx.budget.check() {
+			break
+		}
 		childStart := int(child.StartByte())
 		childEnd := int(child.EndByte())
 		if childStart < nodeStart {
@@ -5984,14 +5877,15 @@ func appendTextRange(nodes *[]*Node, text string, r Range) {
 // unwrapped children that belong in a wrapper node and, if so,
 // synthesises the wrapper.  Returns nil if no special handling applies.
 func synthesiseSectionContent(bt *gotreesitter.BoundTree, n *gotreesitter.Node, source []byte, ctx *parseCtx) *Node {
-	if n.ChildCount() == 0 {
+	children := n.Children()
+	if len(children) == 0 {
 		return nil
 	}
 
 	// Collect child types for pattern matching.
-	childTypes := make([]string, n.ChildCount())
-	for i := 0; i < n.ChildCount(); i++ {
-		childTypes[i] = bt.NodeType(n.Child(i))
+	childTypes := make([]string, len(children))
+	for i, child := range children {
+		childTypes[i] = bt.NodeType(child)
 	}
 
 	// Pattern: block_quote_marker + paragraph/... = blockquote.
@@ -6007,8 +5901,7 @@ func synthesiseSectionContent(bt *gotreesitter.BoundTree, n *gotreesitter.Node, 
 		var quotes []*Node
 		var bq *Node
 		prevEnd := -1
-		for i := 0; i < n.ChildCount(); i++ {
-			child := n.Child(i)
+		for i, child := range children {
 			ct := childTypes[i]
 			if ct == "block_quote_marker" {
 				startNewQuote := bq == nil
@@ -6057,9 +5950,8 @@ func synthesiseSectionContent(bt *gotreesitter.BoundTree, n *gotreesitter.Node, 
 	if hasListItem {
 		list := newNodeFromTree(NodeList, n)
 		var lastItem *Node
-		for i := 0; i < n.ChildCount(); i++ {
-			child := n.Child(i)
-			ct := bt.NodeType(child)
+		for i, child := range children {
+			ct := childTypes[i]
 			if ct == "list_item" {
 				applyListMarkerAttrs(bt, list, child)
 				if converted := convertListItemCtx(bt, child, source, ctx); converted != nil {
@@ -6094,7 +5986,7 @@ func synthesiseSectionContent(bt *gotreesitter.BoundTree, n *gotreesitter.Node, 
 		}
 	}
 	if hasFenceDelim {
-		return convertCodeBlock(bt, n, "fenced_code_block", ctx)
+		return convertCodeBlock(bt, n, "fenced_code_block", source, ctx)
 	}
 
 	// Pattern: pipe_table_header + pipe_table_delimiter_row + pipe_table_row = table
@@ -6108,8 +6000,7 @@ func synthesiseSectionContent(bt *gotreesitter.BoundTree, n *gotreesitter.Node, 
 	if hasPipeTableHeader {
 		table := newNodeFromTree(NodeTable, n)
 		var aligns []string
-		for i := 0; i < n.ChildCount(); i++ {
-			child := n.Child(i)
+		for i, child := range children {
 			ct := childTypes[i]
 			switch ct {
 			case "pipe_table_header", "pipe_table_row":

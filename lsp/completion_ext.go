@@ -29,13 +29,14 @@ var commonFrontmatterKeys = []string{
 func completionItems(doc *mdpp.Document, source []byte, prefix string) []CompletionItem {
 	trimmed := strings.TrimLeft(prefix, " \t")
 	token := completionToken(prefix)
+	gfm := doc.Profile() == mdpp.ProfileGFM
 
 	switch {
-	case strings.HasPrefix(trimmed, "[[embed:"):
+	case !gfm && strings.HasPrefix(trimmed, "[[embed:"):
 		return nil
-	case strings.HasPrefix(trimmed, "[[") || strings.HasSuffix(trimmed, "[["):
+	case !gfm && (strings.HasPrefix(trimmed, "[[") || strings.HasSuffix(trimmed, "[[")):
 		return directiveCompletions()
-	case isFootnoteCompletionContext(token):
+	case !gfm && isFootnoteCompletionContext(token):
 		if items := footnoteCompletionItems(source, footnoteCompletionPrefix(token)); len(items) > 0 {
 			return items
 		}
@@ -47,7 +48,7 @@ func completionItems(doc *mdpp.Document, source []byte, prefix string) []Complet
 		if items := headingAnchorCompletionItems(doc, headingAnchorCompletionPrefix(token)); len(items) > 0 {
 			return items
 		}
-	case isEmojiCompletionContext(token):
+	case !gfm && isEmojiCompletionContext(token):
 		if items := emojiCompletionItems(emojiCompletionPrefix(token)); len(items) > 0 {
 			return items
 		}
@@ -61,24 +62,15 @@ func completionToken(prefix string) string {
 }
 
 func offsetInFrontmatter(source []byte, offset int) bool {
-	if offset < 0 || len(source) < 4 || !bytes.HasPrefix(source, []byte("---\n")) {
+	if offset < 0 {
 		return false
 	}
-	if offset <= len("---\n") {
+	if offset <= 4 && (bytes.HasPrefix(source, []byte("---\n")) ||
+		bytes.HasPrefix(source, []byte("---\r"))) {
 		return true
 	}
-	rest := source[len("---\n"):]
-	closeIdx := bytes.Index(rest, []byte("\n---\n"))
-	closeLen := len("\n---\n")
-	if closeIdx < 0 {
-		if bytes.HasSuffix(rest, []byte("\n---")) {
-			closeIdx = len(rest) - 4
-			closeLen = len("\n---")
-		} else {
-			return false
-		}
-	}
-	return offset < len("---\n")+closeIdx+closeLen
+	block, _ := mdpp.ReadFrontmatter(source, 0)
+	return block != nil && offset < block.Closing.End
 }
 
 func frontmatterCompletionItems(doc *mdpp.Document, prefix string) []CompletionItem {

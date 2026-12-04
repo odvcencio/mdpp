@@ -1,12 +1,9 @@
 package mdpp
 
 import (
-	"bytes"
 	"strconv"
 	"strings"
 	"time"
-
-	"gopkg.in/yaml.v3"
 )
 
 // Heading represents a heading found in the document.
@@ -76,22 +73,20 @@ func collectHeadings(n *Node, out *[]Heading) {
 		return
 	}
 	if n.Type == NodeHeading {
-		level := 1
-		if s, ok := n.Attrs["level"]; ok {
-			if v, err := strconv.Atoi(s); err == nil {
-				level = v
-			}
-		}
-		text := collectNodeText(n)
-		*out = append(*out, Heading{
-			Level: level,
-			Text:  text,
-			ID:    slugify(text),
-		})
+		*out = append(*out, headingFromNode(n))
 	}
 	for _, child := range n.Children {
 		collectHeadings(child, out)
 	}
+}
+
+func headingFromNode(n *Node) Heading {
+	level, err := strconv.Atoi(n.Attrs["level"])
+	if err != nil {
+		level = 1
+	}
+	text := collectNodeText(n)
+	return Heading{Level: level, Text: text, ID: slugify(text)}
 }
 
 // TableOfContents returns a table of contents derived from all headings
@@ -125,42 +120,30 @@ func (d *Document) extractFrontmatterCtx(ctx *parseCtx) {
 	if d.Source == nil || ctx.gfm() {
 		return
 	}
-	var data map[string]any
-	yamlBlock, end, ok := parseFrontmatter(d.Source, &data)
-	if !ok {
+	block, err := ReadFrontmatter(d.Source, 0)
+	if err != nil {
+		end := min(len(d.Source), DefaultFrontmatterLimit)
+		if block != nil {
+			end = block.Closing.End
+		}
+		d.diagnostics = append(d.diagnostics, Diagnostic{
+			Code:     DiagFrontmatter,
+			Severity: SeverityWarning,
+			Message:  err.Error(),
+			Range:    sourceRange(d.Source, 0, end),
+		})
 		return
 	}
-	d.frontmatterData = data
-	d.attachFrontmatterNode(yamlBlock, end)
-}
-
-// parseFrontmatter returns the YAML bytes and complete source range for a
-// valid leading frontmatter block. The parser and source transforms share
-// this detector so an indented YAML scalar line cannot become a delimiter.
-func parseFrontmatter(source []byte, data *map[string]any) ([]byte, int, bool) {
-	if !bytes.HasPrefix(source, []byte("---\n")) {
-		return nil, 0, false
-	}
-	rest := source[4:]
-	idx := bytes.Index(rest, []byte("\n---\n"))
-	closingLen := len("\n---\n")
-	if idx < 0 {
-		if bytes.HasSuffix(rest, []byte("\n---")) {
-			idx = len(rest) - len("\n---")
-			closingLen = len("\n---")
-		} else {
-			return nil, 0, false
+	if block != nil && block.YAML.Start != block.YAML.End {
+		d.frontmatterData = block.Values
+		// Keep the frontmatter node's display literal compatible. YAML
+		// values are decoded from the full span by ReadFrontmatter.
+		end := block.YAML.End
+		if d.Source[end-1] == '\n' {
+			end--
 		}
+		d.attachFrontmatterNode(d.Source[block.YAML.Start:end], block.Closing.End)
 	}
-	yamlBlock := rest[:idx]
-	var parsed map[string]any
-	if err := yaml.Unmarshal(yamlBlock, &parsed); err != nil {
-		return nil, 0, false
-	}
-	if data != nil {
-		*data = parsed
-	}
-	return yamlBlock, 4 + idx + closingLen, true
 }
 
 func (d *Document) attachFrontmatterNode(yamlBlock []byte, end int) {

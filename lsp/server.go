@@ -399,6 +399,11 @@ func (s *Server) asyncPublishDocumentReady(open *OpenDocument) error {
 	if open == nil {
 		return nil
 	}
+	s.store.mu.RLock()
+	defer s.store.mu.RUnlock()
+	if s.store.docs[open.URI] != open {
+		return nil
+	}
 	doc, _, index, version := open.Snapshot()
 	if err := s.writeFramed(notification("textDocument/publishDiagnostics", PublishDiagnosticsParams{
 		URI:         open.URI,

@@ -32,39 +32,45 @@ type formattedLine struct {
 
 // Format reformats src into canonical Markdown++ form.
 func Format(src []byte) ([]byte, error) {
+	return FormatWithOptions(src, mdpp.ParseOptions{})
+}
+
+// FormatWithOptions reformats source using the same parse options for edits
+// and for checking that the result preserves the input's meaning.
+func FormatWithOptions(src []byte, options mdpp.ParseOptions) ([]byte, error) {
 	current := src
 	// AST-aware rewrites can expose syntax to a later pass (for example,
 	// unwrapping a paragraph can create a list-marker line). Iterate to the
 	// formatter's fixed point so one public call always returns canonical,
 	// idempotent output.
 	for i := 0; i < 32; i++ {
-		next, err := formatOnce(current)
+		next, err := formatOnce(current, options)
 		if err != nil {
 			return nil, err
 		}
 		if bytes.Equal(next, current) {
-			if difference := meaningDifference(src, next); difference != "" {
+			if difference := meaningDifference(src, next, options); difference != "" {
 				return append([]byte(nil), src...), stdfmt.Errorf("%w: %s", ErrMeaningChanged, difference)
 			}
 			return next, nil
 		}
 		current = next
 	}
-	if difference := meaningDifference(src, current); difference != "" {
+	if difference := meaningDifference(src, current, options); difference != "" {
 		return append([]byte(nil), src...), stdfmt.Errorf("%w: %s", ErrMeaningChanged, difference)
 	}
 	return current, nil
 }
 
-func meaningDifference(before, after []byte) string {
+func meaningDifference(before, after []byte, options mdpp.ParseOptions) string {
 	if bytes.Equal(before, after) {
 		return ""
 	}
-	beforeDoc, err := mdpp.Parse(before)
+	beforeDoc, err := mdpp.ParseWithOptions(before, options)
 	if err != nil {
 		return "could not parse input"
 	}
-	afterDoc, err := mdpp.Parse(after)
+	afterDoc, err := mdpp.ParseWithOptions(after, options)
 	if err != nil {
 		return "could not parse formatted output"
 	}
@@ -107,7 +113,13 @@ func meaningDifference(before, after []byte) string {
 // frontmatter, protected code, and rendered HTML under the formatter's
 // meaning-preservation contract.
 func PreservesMeaning(before, after []byte) bool {
-	return meaningDifference(before, after) == ""
+	return PreservesMeaningWithOptions(before, after, mdpp.ParseOptions{})
+}
+
+// PreservesMeaningWithOptions checks the formatter's meaning-preservation
+// contract for the supplied dialect and parse settings.
+func PreservesMeaningWithOptions(before, after []byte, options mdpp.ParseOptions) bool {
+	return meaningDifference(before, after, options) == ""
 }
 
 type codeSignature struct {
@@ -125,7 +137,7 @@ func frontmatterBytes(doc *mdpp.Document, source []byte) []byte {
 		if n.Type != mdpp.NodeFrontmatter {
 			return true
 		}
-		start, end, ok := rawFrontmatterRange(source, n.Range.StartByte, n.Range.EndByte)
+		start, end, ok := doc.OriginalRange(source, n.Range)
 		if ok {
 			result = append([]byte(nil), source[start:end]...)
 		}
@@ -155,42 +167,6 @@ func protectedCodeSignature(doc *mdpp.Document, source []byte) ([]codeSignature,
 		return true
 	})
 	return result, rangeErr
-}
-
-func rawFrontmatterRange(source []byte, start, end int) (int, int, bool) {
-	if start < 0 || end < start {
-		return 0, 0, false
-	}
-	rawStart := rawOffsetForNormalizedSource(source, start)
-	rawEnd := rawOffsetForNormalizedSource(source, end)
-	if rawStart < 0 || rawEnd < rawStart || rawEnd > len(source) {
-		return 0, 0, false
-	}
-	return rawStart, rawEnd, true
-}
-
-func rawOffsetForNormalizedSource(source []byte, target int) int {
-	if target <= 0 {
-		return 0
-	}
-	normalized := 0
-	for raw := 0; raw < len(source); raw++ {
-		if source[raw] == '\r' {
-			if raw+1 < len(source) && source[raw+1] == '\n' {
-				raw++
-			}
-			normalized++
-		} else {
-			normalized++
-		}
-		if normalized == target {
-			return raw + 1
-		}
-	}
-	if normalized < target {
-		return len(source)
-	}
-	return -1
 }
 
 func exactCodeBlock(n *mdpp.Node, source []byte) (string, string, error) {
@@ -253,12 +229,12 @@ func normalizeHTML(s string) string {
 	return strings.TrimSpace(s)
 }
 
-func formatOnce(src []byte) ([]byte, error) {
+func formatOnce(src []byte, options mdpp.ParseOptions) ([]byte, error) {
 	// Normalize before parsing: the AST's byte and line ranges must be
 	// computed against the same bytes the line rewrites read, or CRLF and
 	// BOM inputs shift every range.
 	src = bytes.TrimPrefix(normalizeLineEndings(src), []byte{0xEF, 0xBB, 0xBF})
-	doc, err := mdpp.Parse(src)
+	doc, err := mdpp.ParseWithOptions(src, options)
 	if err != nil {
 		return nil, err
 	}

@@ -32,9 +32,10 @@ const (
 	//   - a single tilde pair ("~x~") is strikethrough, as in GFM, not
 	//     subscript.
 	//
-	// Task list items, tables, strikethrough, autolinks and the reading of
-	// reference links stay. Ranges, diagnostics and the budgets behave as in
-	// the default profile.
+	// Task list items, tables, strikethrough and reference links stay.
+	// Bare URLs and email addresses in prose become links. Table output fits
+	// the header width, and trusted raw HTML uses GFM's tag filter.
+	// Ranges, diagnostics and budgets behave as in the default profile.
 	ProfileGFM
 )
 
@@ -67,7 +68,7 @@ var shortcutObserver func(entry string, allowed bool)
 
 // shortcut is the one switch for the shortcut readers. A shortcut reader builds
 // block nodes without the grammar (the fast block path and the readers for
-// block quotes, deep lists, containers, indented documents, reference
+// block quotes, containers, indented documents, reference
 // definitions, HTML blocks, leading thematic breaks and the heading-split
 // chunking). Every such entry asks this method first, with its own name, and
 // returns without reading when the answer is false.

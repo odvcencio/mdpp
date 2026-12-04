@@ -11,7 +11,11 @@ import (
 	"strings"
 )
 
-const jsonrpcVersion = "2.0"
+const (
+	jsonrpcVersion      = "2.0"
+	maxFrameHeaderBytes = 8 << 10
+	maxFrameBodyBytes   = 32 << 20
+)
 
 type ResponseError struct {
 	Code    int    `json:"code"`
@@ -43,12 +47,17 @@ var errExit = errors.New("lsp exit requested")
 
 func readFramedMessage(r *bufio.Reader) ([]byte, error) {
 	contentLength := -1
+	headerBytes := 0
 	for {
-		line, err := r.ReadString('\n')
+		raw, err := r.ReadSlice('\n')
+		headerBytes += len(raw)
+		if errors.Is(err, bufio.ErrBufferFull) || headerBytes > maxFrameHeaderBytes {
+			return nil, errors.New("LSP frame header exceeds size limit")
+		}
 		if err != nil {
 			return nil, err
 		}
-		line = strings.TrimRight(line, "\r\n")
+		line := strings.TrimRight(string(raw), "\r\n")
 		if line == "" {
 			break
 		}
@@ -60,6 +69,12 @@ func readFramedMessage(r *bufio.Reader) ([]byte, error) {
 			n, err := strconv.Atoi(strings.TrimSpace(value))
 			if err != nil || n < 0 {
 				return nil, fmt.Errorf("invalid Content-Length header %q", value)
+			}
+			if contentLength >= 0 {
+				return nil, errors.New("duplicate Content-Length header")
+			}
+			if n > maxFrameBodyBytes {
+				return nil, fmt.Errorf("LSP frame body exceeds %d bytes", maxFrameBodyBytes)
 			}
 			contentLength = n
 		}

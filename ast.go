@@ -156,15 +156,21 @@ type Document struct {
 	linkRefDefs     map[string]linkRefDef
 	diagnostics     []Diagnostic
 	sourceHadCR     bool
-	profile         ParseProfile
+	parseOptions    ParseOptions
 }
 
 // Profile returns the dialect that the document was parsed as.
 func (d *Document) Profile() ParseProfile {
+	return d.ParseOptions().Profile
+}
+
+// ParseOptions returns the options used to read the document. A source tool
+// can pass them back to ParseWithOptions when checking a proposed edit.
+func (d *Document) ParseOptions() ParseOptions {
 	if d == nil {
-		return ProfileMarkdownPlus
+		return ParseOptions{}
 	}
-	return d.profile
+	return d.parseOptions
 }
 
 // SourceHadCarriageReturns reports whether the input to Parse contained CR

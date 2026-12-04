@@ -3,8 +3,6 @@ package mdpp
 import (
 	"strings"
 	"testing"
-
-	gotreesitter "github.com/odvcencio/gotreesitter"
 )
 
 func TestEscapedDestinationLinkParagraphRecovers(t *testing.T) {
@@ -90,7 +88,7 @@ func TestRecoveryErrorBlockChunksRespectBlockInternals(t *testing.T) {
 }
 
 func TestInlineErrorDiagnosticWithoutBaseUsesMatchingSourceSpan(t *testing.T) {
-	inline := `<a href="x"`
+	inline := `[a](<b`
 	source := []byte("earlier paragraph\n" + inline + "\n")
 	ctx := &parseCtx{}
 	parseInlineAt(inline, source, -1, ctx)
@@ -294,40 +292,16 @@ func TestMalformedInlineLinkFallbackHasSourceRange(t *testing.T) {
 	t.Fatalf("missing MDPP-PARSE-006 diagnostic; got %+v", doc.Diagnostics())
 }
 
-func TestInlineErrorNodeFallsBackToSourceWithDiagnostic(t *testing.T) {
-	source := `<a href="x"`
-	tree, timedOut, err := parsePooledInline([]byte(source))
-	if err != nil || tree == nil || timedOut {
-		t.Fatalf("inline error fixture did not parse fully: tree=%v timedOut=%t err=%v", tree != nil, timedOut, err)
-	}
-	if errors := inlineErrorNodes(gotreesitter.Bind(tree).RootNode()); len(errors) == 0 {
-		tree.Release()
-		t.Fatal("inline error fixture no longer produces a tree-sitter ERROR or MISSING node")
-	}
-	tree.Release()
-	ctx := &parseCtx{}
-	children := parseInlineAt(source, []byte(source), 0, ctx)
-	doc := &Document{
-		Root:        &Node{Type: NodeDocument, Children: []*Node{{Type: NodeParagraph, Children: children}}},
-		Source:      []byte(source),
-		diagnostics: ctx.recoveryDiagnostics,
-	}
-	rendered, err := Render(doc, RenderOptions{HeadingIDs: false})
+func TestInlineGrammarPreservesEmphasisBeforeIncompleteTag(t *testing.T) {
+	source := `*x* <a href="x"`
+	doc := MustParse([]byte(source))
+	rendered, err := Render(doc, RenderOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(rendered), `&lt;a href=&#34;x&#34;`) {
-		t.Fatalf("inline ERROR source was not preserved: %s", rendered)
+	if !doc.StructureCertified() || !strings.Contains(string(rendered), `<em>x</em> &lt;a href=&#34;x&#34;`) {
+		t.Fatalf("incomplete tag: rendered %s, diagnostics %v", rendered, doc.Diagnostics())
 	}
-	for _, diagnostic := range doc.Diagnostics() {
-		if diagnostic.Code == "MDPP-PARSE-006" {
-			if diagnostic.Severity != SeverityWarning || diagnostic.Range.StartByte != 0 || diagnostic.Range.EndByte != len(source) {
-				t.Fatalf("unexpected inline MDPP-PARSE-006 diagnostic: %+v", diagnostic)
-			}
-			return
-		}
-	}
-	t.Fatalf("missing MDPP-PARSE-006 diagnostic; got %+v", doc.Diagnostics())
 }
 
 func TestLongLineFallsBackWithinItsTopLevelBlock(t *testing.T) {

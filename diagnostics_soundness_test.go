@@ -39,9 +39,9 @@ func TestInlineFallbackUncertaintyCoversTheWholeSpan(t *testing.T) {
 		src        string
 		start, end int // the span that was returned as text
 	}{
-		{"~~x~~ <<a http://a\n", 0, 18}, // the strikethrough is lost
-		{"*x* ~~<<a http://a\n", 0, 18},
-		{"a *b* <<a http://a\n", 0, 18},
+		{"~~x~~ [a](<b\n", 0, 12}, // the strikethrough is lost
+		{"*x* ~~[a](<b\n", 0, 12},
+		{"a *b* [a](<b\n", 0, 12},
 	}
 	for _, tc := range cases {
 		doc := MustParse([]byte(tc.src))
@@ -60,29 +60,29 @@ func TestInlineFallbackUncertaintyCoversTheWholeSpan(t *testing.T) {
 // never certified.
 func TestDiagnosticsSurviveEveryReturnPath(t *testing.T) {
 	filler := strings.Repeat("Plain words fill the section so that the document is long enough to be cut into chunks.\n", 12)
-	segmented := "# One\n\n" + filler + "\n# Two\n\n*x* <a http://a\n\n" + filler + "\n# Three\n\n" + filler
+	segmented := "# One\n\n" + filler + "\n# Two\n\n*x* [a](<b\n\n" + filler + "\n# Three\n\n" + filler
 	cases := []struct {
 		name, src  string
 		start, end int
 	}{
-		{"fast block path", "***\n*x* <a http://a\n", 4, 19},
+		{"fast block path", "***\n*x* [a](<b\n", 4, 14},
 		{"fast block path, link", "***\n[a](<b\n", 4, 10},
-		{"fast path attempt that is given up", "***\n*x* <a http://a\n\n- [x]\ta\n", 4, 19},
+		{"fast path attempt that is given up", "***\n*x* [a](<b\n\n- [x]\ta\n", 4, 14},
 		{"after an HTML block", "<!-- -->\n [a](<b\n", 9, 16},
-		{"segmented document", segmented, strings.Index(segmented, "*x* <a"), strings.Index(segmented, "*x* <a") + len("*x* <a http://a")},
-		{"chunk before a container", "*x* <a http://a\n\n:::note\nbody\n:::\n", 0, 15},
-		{"chunk after a container", ":::note\nbody\n:::\n\n*x* <a http://a\n", 18, 33},
-		{"container body", ":::note\n*x* <a http://a\n:::\n", 8, 23},
+		{"segmented document", segmented, strings.Index(segmented, "*x* [a](<b"), strings.Index(segmented, "*x* [a](<b") + len("*x* [a](<b")},
+		{"chunk before a container", "*x* [a](<b\n\n:::note\nbody\n:::\n", 0, 10},
+		{"chunk after a container", ":::note\nbody\n:::\n\n*x* [a](<b\n", 18, 28},
+		{"container body", ":::note\n*x* [a](<b\n:::\n", 8, 18},
 		// The simple block quote reader builds the quote from the stripped text.
 		// The inner document's diagnostics move through the quote's byte map.
-		{"block quote", "> *x* <a http://a\n", 2, 17},
-		{"block quote after a break (fast path)", "***\n> *x* <a http://a\n", 6, 21},
-		{"block quote, second line", "> a\n> *x* <a http://a\n", 6, 21},
-		{"nested block quote", "> > *x* <a http://a\n", 4, 19},
-		{"three nested block quotes", "> > > *x* <a http://a\n", 6, 21},
-		{"block quote with a tab", ">\t*x* <a http://a\n", 2, 17},
-		{"block quote after a paragraph", "text\n\n> *x* <a http://a\n", 8, 23},
-		{"block quote before a paragraph", "> *x* <a http://a\n\ntext\n", 2, 17},
+		{"block quote", "> *x* [a](<b\n", 2, 12},
+		{"block quote after a break (fast path)", "***\n> *x* [a](<b\n", 6, 16},
+		{"block quote, second line", "> a\n> *x* [a](<b\n", 6, 16},
+		{"nested block quote", "> > *x* [a](<b\n", 4, 14},
+		{"three nested block quotes", "> > > *x* [a](<b\n", 6, 16},
+		{"block quote with a tab", ">\t*x* [a](<b\n", 2, 12},
+		{"block quote after a paragraph", "text\n\n> *x* [a](<b\n", 8, 18},
+		{"block quote before a paragraph", "> *x* [a](<b\n\ntext\n", 2, 12},
 	}
 	for _, tc := range cases {
 		fastBlockChunkDisabled = true
@@ -128,9 +128,9 @@ func TestQuoteDiagnosticsInTheGFMProfile(t *testing.T) {
 		src        string
 		start, end int
 	}{
-		{"> *x* <a http://a\n", 2, 17},
-		{"***\n> *x* <a http://a\n", 6, 21},
-		{"> > *x* <a http://a\n", 4, 19},
+		{"> *x* [a](<b\n", 2, 12},
+		{"***\n> *x* [a](<b\n", 6, 16},
+		{"> > *x* [a](<b\n", 4, 14},
 	} {
 		doc, err := ParseWithOptions([]byte(tc.src), ParseOptions{Profile: ProfileGFM})
 		if err != nil {
@@ -200,7 +200,7 @@ func TestJoinedParagraphKeepsOnlyTheDiagnosticsOfTheJoinedReading(t *testing.T) 
 	}{
 		{"alone", link + " [a](<b\n", 0},
 		{"after a break (fast path)", "***\n" + link + " [a](<b\n", 4},
-		{"two blocks", link + " [a](<b\n\n*x* <a http://a\n", 0},
+		{"two blocks", link + " [a](<b\n\n*x* [a](<b\n", 0},
 	}
 	for _, tc := range cases {
 		check := func(label string, doc *Document) {

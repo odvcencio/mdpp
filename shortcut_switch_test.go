@@ -16,7 +16,6 @@ import (
 var shortcutEntries = []string{
 	"parseCommonMarkHTMLBlocks",
 	"parseContainerDocumentCtx",
-	"parseDeepNestedListDocument",
 	"parseAllIndentedDocument",
 	"parseFastBlockChunk",
 	"parseLeadingThematicBreaks",
@@ -38,6 +37,7 @@ var notShortcuts = map[string]string{
 	"ParseWithTree":              "public API",
 	"ParseIncremental":           "public API",
 	"parseDocument":              "the grammar path",
+	"parseTopLevel":              "budgeted wrapper of the grammar path",
 	"parseDocumentCtx":           "the grammar path",
 	"parseDocumentRetainTree":    "the grammar path",
 	"parseDocumentRetainTreeCtx": "the grammar path",
@@ -47,7 +47,6 @@ var notShortcuts = map[string]string{
 	"parseFastBlockChunkAttempt": "the attempt that parseFastBlockChunk makes after it has consulted the switch",
 	"noTreeDocument":             "a limit, not a reader: the source as text with a diagnostic",
 	"parseLongLineFallback":      "a limit, not a reader: a line over the complexity limit is kept as text with a diagnostic",
-	"deepListUncertainDocument":  "a limit, not a reader: the source as text with a diagnostic",
 	"budgetFallback":             "a limit, not a reader: the source as text with a diagnostic",
 	"textFallbackDocument":       "a limit, not a reader: the source as text with a diagnostic",
 	"finishBudgetedParse":        "post-processing of a finished parse",

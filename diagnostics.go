@@ -27,6 +27,10 @@ const (
 	// DiagNoTree: the block grammar produced no tree. The whole source is
 	// returned as text.
 	DiagNoTree = "MDPP-PARSE-007"
+	// DiagFrontmatter reports a closed malformed or oversized metadata block.
+	DiagFrontmatter = "MDPP-PARSE-010"
+	// DiagDirectiveAttributes reports a malformed attribute group on a directive.
+	DiagDirectiveAttributes = "MDPP-PARSE-011"
 )
 
 // StructureUncertain reports whether the diagnostic says that the document

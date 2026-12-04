@@ -8,8 +8,16 @@ package mdpp
 // Sanitize false, raw HTML and URLs pass through unchanged for trusted-author
 // content.
 type RenderOptions struct {
-	HighlightCode       bool
-	HeadingIDs          bool
+	HighlightCode bool
+	HeadingIDs    bool
+	// UniqueHeadingIDs uses Outline IDs for headings and generated TOC links.
+	UniqueHeadingIDs bool
+	// DisableGFMTagFilter permits all trusted raw HTML tags in the GFM
+	// profile. It has no effect when raw HTML is escaped or sanitized.
+	DisableGFMTagFilter bool
+	// FlattenNestedStrong suppresses redundant nested strong tags, as in
+	// the historical GFM 0.29 HTML output.
+	FlattenNestedStrong bool
 	UnsafeHTML          bool
 	HardWraps           bool
 	WrapEmoji           bool
@@ -56,6 +64,7 @@ func rendererFromOptions(opts RenderOptions) *Renderer {
 	rendererOptions := []Option{
 		WithHighlightCode(opts.HighlightCode),
 		WithHeadingIDs(opts.HeadingIDs),
+		WithUniqueHeadingIDs(opts.UniqueHeadingIDs),
 		WithUnsafeHTML(opts.UnsafeHTML),
 		WithHardWraps(opts.HardWraps),
 		WithWrapEmoji(opts.WrapEmoji),
@@ -73,6 +82,8 @@ func rendererFromOptions(opts RenderOptions) *Renderer {
 	}
 	r := NewRenderer(rendererOptions...)
 	r.sanitize = opts.Sanitize
+	r.disableGFMTagFilter = opts.DisableGFMTagFilter
+	r.flattenNestedStrong = opts.FlattenNestedStrong
 	r.math = opts.Math
 	return r
 }

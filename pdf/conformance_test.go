@@ -29,7 +29,7 @@ func TestConformancePDFCorpus(t *testing.T) {
 		t.Skip("no PDF conformance fixtures present")
 	}
 
-	skipIfNoLocalChrome(t)
+	browserURL := testBrowserURL(t)
 	if _, err := exec.LookPath("pdftoppm"); err != nil {
 		t.Skip("pdftoppm not available")
 	}
@@ -52,6 +52,7 @@ func TestConformancePDFCorpus(t *testing.T) {
 			}
 
 			pdf, err := Render(mdpp.MustParse(input), Options{
+				BrowserURL:    browserURL,
 				RenderOptions: mdpp.RenderOptions{},
 				Timeout:       60 * time.Second,
 				SettleDelay:   10 * time.Millisecond,
