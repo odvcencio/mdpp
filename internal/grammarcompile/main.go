@@ -10,20 +10,30 @@ import (
 
 func main() {
 	grammar := grammargen.NewGrammar("mdpp_directive_attributes")
+	space := grammargen.Sym("_space")
+	item := grammargen.Choice(
+		grammargen.Sym("identifier"),
+		grammargen.Sym("class"),
+		grammargen.Sym("attribute"),
+	)
 	grammar.Define("attribute_group", grammargen.Seq(
 		grammargen.Str("{"),
-		grammargen.Repeat(grammargen.Choice(
-			grammargen.Sym("identifier"),
-			grammargen.Sym("class"),
-			grammargen.Sym("attribute"),
+		grammargen.Optional(space),
+		grammargen.Optional(grammargen.Seq(
+			item,
+			grammargen.Repeat(grammargen.Seq(space, item)),
+			grammargen.Optional(space),
 		)),
 		grammargen.Str("}"),
 	))
+	grammar.Define("_space", grammargen.Token(grammargen.Pat(`[ \t]+`)))
 	grammar.Define("identifier", grammargen.Token(grammargen.Pat(`#[^ \t\r\n{}"'=]+`)))
 	grammar.Define("class", grammargen.Token(grammargen.Pat(`\.[^ \t\r\n{}"'=]+`)))
 	grammar.Define("attribute", grammargen.Seq(
 		grammargen.Field("key", grammargen.Sym("key")),
+		grammargen.Optional(space),
 		grammargen.Str("="),
+		grammargen.Optional(space),
 		grammargen.Field("value", grammargen.Choice(
 			grammargen.Sym("bare"),
 			grammargen.Sym("double_quoted"),
@@ -34,7 +44,6 @@ func main() {
 	grammar.Define("bare", grammargen.Token(grammargen.Pat(`[^ \t\r\n{}"']+`)))
 	grammar.Define("double_quoted", grammargen.Token(grammargen.Pat(`"([^"\\\r\n]|\\[^\r\n])*"`)))
 	grammar.Define("single_quoted", grammargen.Token(grammargen.Pat(`'([^'\\\r\n]|\\[^\r\n])*'`)))
-	grammar.SetExtras(grammargen.Pat(`[ \t]`))
 
 	blob, err := grammargen.Generate(grammar)
 	if err != nil {

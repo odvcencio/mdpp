@@ -70,7 +70,7 @@ func latexMathGrammar() *grammargen.Grammar {
 		grammargen.Str("^"),
 		grammargen.Choice(
 			grammargen.Sym("group"),
-			grammargen.Sym("_atom"),
+			grammargen.Sym("script_atom"),
 		),
 	))
 
@@ -79,7 +79,7 @@ func latexMathGrammar() *grammargen.Grammar {
 		grammargen.Str("_"),
 		grammargen.Choice(
 			grammargen.Sym("group"),
-			grammargen.Sym("_atom"),
+			grammargen.Sym("script_atom"),
 		),
 	))
 
@@ -106,8 +106,8 @@ func latexMathGrammar() *grammargen.Grammar {
 		),
 	)))
 
-	// Single char atom (for bare ^x or _x)
-	g.Define("_atom", grammargen.Token(grammargen.Pat(`[a-zA-Z0-9]`)))
+	// Keep the bare script atom visible so the renderer can read it.
+	g.Define("script_atom", grammargen.Token(grammargen.Pat(`[\p{L}\p{Nd}]\p{M}*`)))
 
 	// Number
 	g.Define("number", grammargen.Token(grammargen.Seq(
@@ -119,8 +119,8 @@ func latexMathGrammar() *grammargen.Grammar {
 		)),
 	)))
 
-	// Text: plain letters
-	g.Define("text", grammargen.Token(grammargen.Repeat1(grammargen.Pat(`[a-zA-Z]`))))
+	// Keep combining marks with the letters they modify.
+	g.Define("text", grammargen.Token(grammargen.Pat(`\p{L}[\p{L}\p{M}]*`)))
 
 	// Operators
 	g.Define("operator", grammargen.Token(grammargen.Pat(`[=+\-*/<>!|&~]`)))
@@ -236,7 +236,7 @@ func renderLatexNode(node *gotreesitter.Node, lang *gotreesitter.Language, src s
 	case "command":
 		return renderLatexCommand(node, lang, src)
 
-	case "number", "text", "operator", "punctuation":
+	case "number", "text", "script_atom", "operator", "punctuation":
 		return html.EscapeString(latexNodeText(node, src))
 
 	default:
