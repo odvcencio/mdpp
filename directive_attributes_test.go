@@ -64,3 +64,16 @@ func TestDirectiveEditCanClearAnUnquotedValue(t *testing.T) {
 		t.Fatalf("label = %q, present %v", value, ok)
 	}
 }
+
+func TestDirectiveGrammarRequiresAttributeSeparators(t *testing.T) {
+	for _, group := range []string{"{title=\"one\"state=ready}", "{title='one'#id}"} {
+		doc := MustParse([]byte(":::note " + group + "\nbody\n:::\n"))
+		if doc.StructureCertified() || len(doc.Diagnostics()) != 1 || doc.Diagnostics()[0].Code != DiagDirectiveAttributes {
+			t.Errorf("group %q: expected attribute diagnostic, got %v", group, doc.Diagnostics())
+		}
+	}
+	attrs, ok := readDirectiveAttributes("{\t#id .wide title = \"one\"\tstate=ready  }")
+	if !ok || len(attrs) != 4 || attrs[2].value != "one" || attrs[3].value != "ready" {
+		t.Fatalf("spaced attributes = %+v, %v", attrs, ok)
+	}
+}
